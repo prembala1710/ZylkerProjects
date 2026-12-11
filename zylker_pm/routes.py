@@ -7,6 +7,7 @@ import re
 from . import __version__
 from .app import Raw, route
 from .domain import (
+    BLOCKER_GATED_STATUSES,
     CLOSED_STATUSES,
     MAX_TASK_DEPTH,
     OPEN_STATUSES,
@@ -18,7 +19,7 @@ from .domain import (
     TRANSITIONS,
 )
 from .errors import NotFound, ValidationError
-from .services import activity, collab, csvio, deps, milestones, projects, reports, taskrefs, tasks, users
+from .services import activity, collab, csvio, deps, helpdocs, milestones, projects, reports, taskrefs, tasks, users
 from .util import truthy
 
 
@@ -66,12 +67,44 @@ def meta(ctx, req):
         "roles": list(ROLES),
         "transitions": {k: list(v) for k, v in TRANSITIONS.items()},
         "max_task_depth": MAX_TASK_DEPTH,
+        "blocker_gated_statuses": list(BLOCKER_GATED_STATUSES),
     }
 
 
 @route("GET", "/api/me")
 def me(ctx, req):
     return users.public(ctx.user)
+
+
+# ----------------------------------------------------------------------------- help
+
+
+@route("GET", "/api/help")
+def help_list(ctx, req):
+    query = (req.query.get("q") or "").strip()
+    if len(query) > helpdocs.MAX_QUERY:
+        raise ValidationError({"q": "must be at most %d characters" % helpdocs.MAX_QUERY})
+    audience = req.query.get("audience")
+    if audience not in (None, "", "me"):
+        raise ValidationError({"audience": "must be 'me' or left out"})
+    pool = helpdocs.listing(ctx.user["role"], req.query.get("context") or None, audience == "me")
+    items = helpdocs.search(query, pool) if query else [helpdocs.summary(a) for a in pool]
+    topics = list(dict.fromkeys(a["topic"] for a in (pool if not query else [helpdocs.get(i["slug"]) for i in items])))
+    return {"items": items, "topics": topics, "query": query, "contexts": list(helpdocs.CONTEXTS)}
+
+
+@route("GET", "/api/help/tools/health-check")
+def help_health_check(ctx, req):
+    values = {name: _int_param(req, name, default, low, high) for name, default, low, high in helpdocs.HEALTH_INPUTS}
+    return helpdocs.health_check(values, ctx.today)
+
+
+@route("GET", "/api/help/{slug}")
+def help_article(ctx, req, slug):
+    article = helpdocs.get(slug)
+    if article is None:
+        raise NotFound("No help article called %r" % slug, code="help_article_not_found")
+    return helpdocs.detail(article)
 
 
 # ---------------------------------------------------------------------------- users

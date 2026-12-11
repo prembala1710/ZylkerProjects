@@ -20,7 +20,7 @@ zylker-pm = "zylker_pm.cli:main"
 packages = ["zylker_pm", "zylker_pm.services"]
 
 [tool.setuptools.package-data]
-zylker_pm = ["static/*"]
+zylker_pm = ["static/*", "help/*.md"]
 
 [tool.ruff]
 line-length = 160

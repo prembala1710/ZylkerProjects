@@ -83,6 +83,14 @@ def project_metrics(ctx, project):
     return m
 
 
+# Thresholds of the health rules. Named so the in-app help quotes the real values instead of a copy of them.
+OVERDUE_SHARE = 0.25  # this share of open tasks overdue -> off track (fewer -> at risk)
+BLOCKED_SHARE = 0.25  # this share of open tasks flagged blocked -> at risk
+BEHIND_POINTS = 15  # progress this many points behind the share of time elapsed -> at risk
+DUE_SOON_DAYS = 14  # due within this many days ...
+DUE_SOON_PROGRESS = 70  # ... and below this percent complete -> at risk
+
+
 def health(project, m, today):
     """Rule-based RAG status; ``reasons`` explains every rule that fired."""
     if project["status"] == "on_hold":
@@ -98,22 +106,22 @@ def health(project, m, today):
         off.append("Project due date (%s) has passed with %d open task(s)" % (due, open_n))
     if m["overdue_critical"]:
         off.append("%d critical task(s) overdue" % m["overdue_critical"])
-    if m["overdue"] and m["overdue"] / open_n >= 0.25:
+    if m["overdue"] and m["overdue"] / open_n >= OVERDUE_SHARE:
         off.append("%d of %d open tasks are overdue" % (m["overdue"], open_n))
     elif m["overdue"]:
         risk.append("%d task(s) overdue" % m["overdue"])
     # Waiting on a predecessor is normal sequencing, so it is NOT a risk by itself. Risk is a task
     # someone flagged as blocked, or a task stuck behind a predecessor that is already late.
-    if m["flagged_blocked"] / open_n >= 0.25:
+    if m["flagged_blocked"] / open_n >= BLOCKED_SHARE:
         risk.append("%d of %d open tasks are flagged as blocked" % (m["flagged_blocked"], open_n))
     if m["delayed_by_blockers"]:
         risk.append("%d task(s) are waiting on overdue predecessors" % m["delayed_by_blockers"])
     progress = m["tasks_pct"]
     if start and due and start < due and start <= today <= due:
         elapsed = 100.0 * (today - start).days / (due - start).days
-        if progress < elapsed - 15:
+        if progress < elapsed - BEHIND_POINTS:
             risk.append("Behind schedule: %d%% complete vs %d%% of time elapsed" % (progress, elapsed))
-    if due and today <= due and (due - today).days <= 14 and progress < 70:
+    if due and today <= due and (due - today).days <= DUE_SOON_DAYS and progress < DUE_SOON_PROGRESS:
         risk.append("Due in %d day(s) but only %d%% complete" % ((due - today).days, progress))
     level = "off_track" if off else "at_risk" if risk else "on_track"
     return {"status": level, "reasons": off + risk}

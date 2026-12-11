@@ -22,6 +22,8 @@ standard library alone - **no packages to install, no build step** - and stores 
 - **Roles and an audit trail** - viewer / member / manager / admin, per-project membership, and a field-level history of every change.
 - **Zoho Cliq notifications** (optional) - assignments, completions, blockers, @mentions and a scheduled overdue digest.
 - **CSV import / export** - bring in a Jira-style export (with a dry run) or take your data out.
+- **Help that knows where you are** - a searchable Help center, a **?** button (or the `?` key) that opens help for the page you are
+  looking at, and live widgets that show the real workflow map and run the real health rules (see [Help center](#help-center)).
 
 ## Quick start
 
@@ -63,6 +65,28 @@ All settings are environment variables; nothing is read from the repository.
 | `ZYLKER_PUBLIC_URL` | *(empty)* | Public base URL (`https://pm.example.com`); makes task keys in Cliq messages clickable |
 | `ZYLKER_CLIQ_ENDPOINT` | *(empty = notifications off)* | A Cliq **incoming webhook URL**. It contains a key - treat it as a secret. Must be `https` (plain `http` only for localhost) |
 | `ZYLKER_CLIQ_BOT_UNIQUE_NAME` | *(empty)* | Post as this bot (appended as `bot_unique_name`, the same convention as the repository's GitHub Informer workflow) |
+
+## Help center
+
+**Help center** in the sidebar (`#/help`) has a guide for every part of the app, grouped by topic and written for a role: the ones you
+cannot use are marked *Needs manager* (or admin), and *Only articles for my role* hides them.
+
+- **Contextual help.** Press **?** (the button in the top bar, or the `?` key when you are not typing in a box) on any page and a panel
+  slides in with the articles written for that page: the board, the list, the timeline, milestones, reports, activity, settings,
+  the dashboard, My tasks, Team workload, Users and access. It follows you if you change page, searches, reads articles inside the panel
+  and has an *Open full page* link. `Esc` closes it and puts your focus back where it was.
+- **Search.** Every word has to match the start of a word, and a plural finds its singular. A hit in a title ranks above a heading, a
+  summary and then the body, and the result shows the matching sentence with the words highlighted and opens at the right section.
+- **Articles stay true.** Numbers that come from the code (the nesting limit, the health thresholds, the import limits) are filled in
+  from the real constants when the article loads. The *task workflow* article has a map you can click through that is drawn from the
+  server's own transition rules, and the *health* article has a calculator that runs the real health rules on numbers you type. Tests
+  check the articles against the code: every CSV column the article promises is accepted by the importer, every role and project status
+  is named, and the calculator agrees with a real project.
+- **Writing an article.** Add a Markdown file to `zylker_pm/help/`: a front matter block (`title`, `summary` up to 160 characters, `topic`,
+  `audience` = the lowest role it is written for, `order`, optional `contexts` and `related`), then `##` / `###` headings, paragraphs, lists,
+  tables, code blocks, `> **Tip:**` / `Note:` / `Warning:` callouts, `[[variable]]` placeholders and the widgets `{{workflow}}` and
+  `{{health-check}}`. Links may only be `help:slug`, `#/route` or `https://...`. A mistake is reported with the file name when the
+  server starts; the shipped articles are part of the package, so they are available wherever the app is installed.
 
 ## Roles
 

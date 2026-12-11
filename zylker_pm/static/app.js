@@ -180,6 +180,7 @@ function saveToken(token, remember) {
   (remember ? localStorage : sessionStorage).setItem('zpm_token', token);
 }
 function signOut(message) {
+  closeHelpDrawer(true);
   localStorage.removeItem('zpm_token'); sessionStorage.removeItem('zpm_token');
   state.token = null; state.me = null; state.projectCache = {};
   showLogin(message);
@@ -231,6 +232,7 @@ async function getProject(key) {
 }
 
 function renderShell() {
+  closeHelpDrawer(true);
   const root = $('#root');
   clear(root);
   const searchBox = h('input', { type: 'search', placeholder: 'Search tasks by title or key\u2026', 'aria-label': 'Search tasks', autocomplete: 'off' });
@@ -259,6 +261,7 @@ function renderShell() {
     h('a', { class: 'nav-link', href: '#/dashboard', dataset: { route: 'dashboard' } }, 'Dashboard'),
     h('a', { class: 'nav-link', href: '#/mine', dataset: { route: 'mine' } }, 'My tasks'),
     h('a', { class: 'nav-link', href: '#/team', dataset: { route: 'team' } }, 'Team workload'),
+    h('a', { class: 'nav-link', href: '#/help', dataset: { route: 'help' } }, 'Help center'),
     h('div', { class: 'nav-heading', text: 'Projects' }),
     h('div', { id: 'project-nav' }),
     hasRole('manager') ? h('button', { class: 'btn small', style: { margin: '8px 10px' }, onclick: openCreateProject }, '+ New project') : null,
@@ -266,6 +269,7 @@ function renderShell() {
     hasRole('admin') ? h('a', { class: 'nav-link', href: '#/users', dataset: { route: 'users' } }, 'Users & access') : null);
 
   const topbar = h('header', { class: 'topbar' }, h('div', { class: 'search' }, searchBox, results), h('span', { class: 'spacer' }),
+    h('button', { class: 'btn help-btn', type: 'button', 'aria-label': 'Help (press ?)', title: 'Help for this page (press ?)', onclick: (e) => toggleHelpDrawer(e.currentTarget) }, '?'),
     avatar(state.me), h('div', { class: 'user-chip' }, h('div', { text: state.me.display_name }), h('div', { class: 'small muted', text: state.me.role })),
     h('button', { class: 'btn small', onclick: () => signOut('You have been signed out.') }, 'Sign out'));
   root.append(h('div', { class: 'layout' }, sidebar, h('div', { class: 'main' }, topbar, h('main', { class: 'content', id: 'view', tabindex: '-1' }))));
@@ -300,6 +304,7 @@ async function route() {
     else if (a === 'mine') await myTasksView(view, alive);
     else if (a === 'team') await teamView(view, alive);
     else if (a === 'users' && hasRole('admin')) await usersView(view, alive);
+    else if (a === 'help') await helpView(view, b, c, alive);
     else await dashboardView(view, alive);
   } catch (e) {
     if (!alive() || !state.token) return;
@@ -1016,6 +1021,301 @@ function openCreateUser() {
   }) }, 'Create user');
   const m = openModal({ title: 'New user', narrow: true, content: h('div', { class: 'stack' }, field('Username', f.username), field('Display name', f.display_name), field('E-mail (optional)', f.email), h('div', { class: 'form-grid' }, field('Role', f.role), field('Weekly capacity (h)', f.weekly_capacity_hours))), footer: [h('button', { class: 'btn', onclick: () => m.close() }, 'Cancel'), create] });
 }
+
+/* ============================== help center ============================== */
+// Articles arrive as a block tree from GET /api/help/{slug} and are built into elements here, so help text can never be markup.
+// Two widgets are drawn from the live server rules (the workflow map and the health rules), so they cannot go out of date.
+const AUDIENCE_LABEL = { viewer: 'Everyone', member: 'Members and above', manager: 'Managers and admins', admin: 'Admins' };
+const CONTEXT_LABEL = { dashboard: 'the dashboard', mine: 'My tasks', team: 'Team workload', users: 'Users and access', board: 'the board', list: 'the list', timeline: 'the timeline', milestones: 'milestones', reports: 'reports', activity: 'activity', settings: 'project settings' };
+const CALLOUT_LABEL = { tip: 'Tip', note: 'Note', warning: 'Warning' };
+const helpCache = new Map();
+async function helpArticle(slug) {
+  if (!helpCache.has(slug)) helpCache.set(slug, await api('/help/' + encodeURIComponent(slug)));
+  return helpCache.get(slug);
+}
+const helpAllowed = (a) => ROLES.indexOf(state.me.role) >= ROLES.indexOf(a.audience);
+const audienceChip = (a) => (helpAllowed(a) ? h('span', { class: 'chip', text: AUDIENCE_LABEL[a.audience] }) : badge('overdue', `Needs ${a.audience}`, `Written for ${AUDIENCE_LABEL[a.audience].toLowerCase()}; your role is ${state.me.role}`));
+const helpHref = (slug, anchor) => '#/help/' + slug + (anchor ? '/' + anchor : '');
+
+function helpInline(nodes, nav) {
+  return nodes.map((n) => {
+    if (n.t === 'text') return n.s;
+    if (n.t === 'code') return h('code', { text: n.s });
+    if (n.t === 'b') return h('strong', {}, helpInline(n.c, nav));
+    if (n.t === 'i') return h('em', {}, helpInline(n.c, nav));
+    if (n.t !== 'a') return null;
+    if (n.kind === 'ext') return h('a', { href: n.href, target: '_blank', rel: 'noopener noreferrer', class: 'help-link' }, helpInline(n.c, nav));
+    if (n.kind === 'app') return h('a', { href: n.href, class: 'help-link', onclick: () => nav && nav.leave && nav.leave() }, helpInline(n.c, nav));
+    const [slug, anchor] = n.href.split('#');
+    return h('a', { href: helpHref(slug, anchor), class: 'help-link', onclick: (e) => { if (nav && nav.open) { e.preventDefault(); nav.open(slug, anchor); } } }, helpInline(n.c, nav));
+  });
+}
+function helpBlocks(blocks, nav) {
+  return blocks.map((b) => {
+    switch (b.t) {
+      case 'h': return h('h' + b.level, { class: 'help-h', id: 'h-' + b.id }, helpInline(b.c, nav),
+        nav && nav.slug ? h('a', { class: 'help-anchor', href: helpHref(nav.slug, b.id), 'aria-label': 'Link to this section', onclick: (e) => { e.preventDefault(); nav.jump(b.id); } }, '#') : null);
+      case 'p': return h('p', {}, helpInline(b.c, nav));
+      case 'ul': return h('ul', {}, b.items.map((i) => h('li', {}, helpInline(i, nav))));
+      case 'ol': return h('ol', {}, b.items.map((i) => h('li', {}, helpInline(i, nav))));
+      case 'table': return h('div', { class: 'help-table' }, h('table', { class: 'table' }, h('thead', {}, h('tr', {}, b.head.map((c) => h('th', {}, helpInline(c, nav))))),
+        h('tbody', {}, b.rows.map((r) => h('tr', {}, r.map((c) => h('td', {}, helpInline(c, nav))))))));
+      case 'code': return h('pre', { class: 'help-code', tabindex: '0' }, b.text);
+      case 'callout': return h('div', { class: 'callout ' + b.kind, role: 'note' }, h('strong', { text: CALLOUT_LABEL[b.kind] + ': ' }), helpInline(b.c, nav));
+      case 'widget': return b.name === 'workflow' ? workflowWidget() : b.name === 'health-check' ? healthWidget() : null;
+      default: return null;
+    }
+  });
+}
+
+// Pick a status, see where a task can go and where it can come from. Drawn from /api/meta, i.e. the real rules.
+function workflowWidget() {
+  const meta = state.meta;
+  const gated = new Set(meta.blocker_gated_statuses || []);
+  const closed = new Set(meta.closed_statuses);
+  let current = 'todo';
+  const box = h('div', { class: 'help-widget workflow-widget', role: 'group', 'aria-label': 'Workflow explorer' });
+  const chip = (s, pressed) => h('button', { type: 'button', class: 'wf-status badge ' + s + (pressed ? ' on' : ''), dataset: { status: s }, 'aria-pressed': String(pressed), onclick: () => { current = s; draw(true); } },
+    STATUS_LABEL[s], closed.has(s) ? h('span', { class: 'wf-tag', text: 'closed' }) : null);
+  function draw(focus) {
+    const to = meta.transitions[current] || [];
+    const from = meta.statuses.filter((s) => (meta.transitions[s] || []).includes(current));
+    clear(box);
+    box.append(h('div', { class: 'wf-row' }, meta.statuses.map((s) => chip(s, s === current))),
+      h('div', { class: 'wf-detail', 'aria-live': 'polite' },
+        h('div', { class: 'wf-line', dataset: { list: 'to' } }, h('span', { class: 'wf-label', text: `From ${STATUS_LABEL[current]} a task can move to` }),
+          to.length ? to.map((s) => chip(s, false)) : h('span', { class: 'muted', text: 'nowhere' })),
+        h('div', { class: 'wf-line', dataset: { list: 'from' } }, h('span', { class: 'wf-label', text: `A task can arrive in ${STATUS_LABEL[current]} from` }),
+          from.length ? from.map((s) => chip(s, false)) : h('span', { class: 'muted', text: 'nowhere' })),
+        gated.has(current) ? h('p', { class: 'small wf-note', dataset: { note: 'gated' }, text: 'Moving a task here needs every task that blocks it to be closed first.' }) : null,
+        current === 'blocked' ? h('p', { class: 'small wf-note', text: 'Always allowed: it is the manual \u201cwaiting on something outside the app\u201d flag.' }) : null,
+        closed.has(current) ? h('p', { class: 'small wf-note', text: 'A closed status. It counts as finished in progress, health and workload.' }) : null));
+    if (focus) box.querySelector('.wf-row [aria-pressed=true]').focus();
+  }
+  draw(false);
+  return box;
+}
+
+// The real project-health rules on numbers you type: the server runs reports.health() on them.
+function healthWidget() {
+  const spec = [['open', 'Open tasks', 20, 1, 100000], ['overdue', 'Overdue', 0, 0, 100000], ['critical_overdue', 'Critical and overdue', 0, 0, 100000], ['flagged_blocked', 'Flagged Blocked', 0, 0, 100000],
+    ['waiting_late', 'Waiting on late predecessors', 0, 0, 100000], ['progress', 'Percent complete', 40, 0, 100], ['length_days', 'Project length (days)', 100, 1, 3650], ['days_left', 'Days left (negative: past due)', 60, -3650, 3650]];
+  const inputs = Object.fromEntries(spec.map(([name, , value, min, max]) => [name, h('input', { type: 'number', value, min, max, step: 1, inputmode: 'numeric', required: true })]));
+  const result = h('div', { class: 'hw-result', 'aria-live': 'polite' });
+  let timer;
+  let seq = 0;
+  async function run() {
+    const mine = ++seq;
+    const query = {};
+    for (const [name, , , min, max] of spec) {
+      const el = inputs[name];
+      if (!el.validity.valid || el.value === '') { clear(result); result.append(h('p', { class: 'error-text', text: `${spec.find((s) => s[0] === name)[1]}: enter a whole number from ${min} to ${max}` })); return; }
+      query[name] = el.value;
+    }
+    try {
+      const r = await api('/help/tools/health-check', { query });
+      if (mine !== seq) return;
+      clear(result);
+      result.append(h('div', { class: 'row wrap' }, healthBadge(r), h('span', { class: 'small muted', text: r.elapsed_pct === null ? 'No time-based rule applies at these dates.' : `${r.elapsed_pct}% of the time has passed` })),
+        r.reasons.length ? h('ul', { class: 'reasons' }, r.reasons.map((x) => h('li', { text: x }))) : h('p', { class: 'small', text: 'No rule fired.' }));
+    } catch (e) {
+      if (mine !== seq) return;
+      clear(result);
+      result.append(h('p', { class: 'error-text', role: 'alert', text: e.message }));
+    }
+  }
+  for (const el of Object.values(inputs)) el.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(run, 150); });
+  const box = h('div', { class: 'help-widget health-widget', role: 'group', 'aria-label': 'Health rules calculator' },
+    h('div', { class: 'hw-grid' }, spec.map(([name, label]) => field(label, inputs[name]))), result);
+  run();
+  return box;
+}
+
+// ---- the Help center page
+function helpResult(r) {
+  return h('a', { class: 'help-result', href: helpHref(r.slug, r.section), dataset: { slug: r.slug } },
+    h('div', { class: 'row wrap' }, h('strong', { text: r.title }), h('span', { class: 'chip', text: r.topic }), h('span', { class: 'spacer' }), audienceChip(r)),
+    h('div', { class: 'small help-snippet' }, r.snippet.map((p) => (p.hit ? h('mark', { text: p.s }) : p.s))));
+}
+function helpCard(a) {
+  return h('a', { class: 'help-card', href: helpHref(a.slug), dataset: { slug: a.slug } }, h('strong', { text: a.title }), h('span', { class: 'small muted', text: a.summary }),
+    h('span', { class: 'row small' }, audienceChip(a), h('span', { class: 'muted', text: `${a.minutes} min read` })));
+}
+async function helpView(view, slug, anchor, alive) {
+  if (slug) return helpArticleView(view, slug, anchor, alive);
+  const all = await api('/help');
+  if (!alive()) return;
+  clear(view);
+  const search = h('input', { type: 'search', id: 'help-search', class: 'help-search-input', placeholder: 'What do you need help with? e.g. blocked, capacity, import', 'aria-label': 'Search help', autocomplete: 'off' });
+  const mine = h('input', { type: 'checkbox' });
+  const topics = h('div', { class: 'help-topics' });
+  const results = h('div', { class: 'stack hidden', 'aria-live': 'polite' });
+  const drawTopics = () => {
+    clear(topics);
+    const onlyMine = mine.checked ? all.items.filter(helpAllowed) : all.items;
+    for (const topic of all.topics) {
+      const items = onlyMine.filter((a) => a.topic === topic);
+      if (items.length) topics.append(h('section', { class: 'help-topic' }, h('h2', { text: topic }), h('div', { class: 'help-cards' }, items.map(helpCard))));
+    }
+  };
+  let timer;
+  let seq = 0;
+  async function find() {
+    const q = search.value.trim();
+    const my = ++seq;
+    topics.classList.toggle('hidden', q !== '');
+    results.classList.toggle('hidden', q === '');
+    if (!q) return;
+    try {
+      const data = await api('/help', { query: { q, audience: mine.checked ? 'me' : '' } });
+      if (my !== seq) return;
+      clear(results);
+      put(results, h('p', { class: 'small muted', text: data.items.length ? `${plural(data.items.length, 'article')} for \u201c${q}\u201d` : '' }),
+        data.items.length ? data.items.map(helpResult) : h('div', { class: 'card empty' }, h('h2', { text: 'Nothing found' }), h('p', { text: `No article matches every word of \u201c${q}\u201d. Try fewer or shorter words, or browse the topics.` })));
+    } catch (e) { if (my === seq) { clear(results); results.append(h('p', { class: 'error-text', text: e.message })); } }
+  }
+  search.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(find, 180); });
+  search.addEventListener('keydown', (e) => { if (e.key === 'Escape' && search.value) { search.value = ''; find(); } });
+  mine.addEventListener('change', () => { drawTopics(); find(); });
+  view.append(h('div', { class: 'page-head' }, h('div', { class: 'titles' }, h('h1', { text: 'Help center' }),
+    h('p', { class: 'muted', text: 'Guides for every part of Zylker Projects. Press ? on any page for help about that page.' }))),
+  h('div', { class: 'card stack help-search' }, search, h('label', { class: 'row small' }, mine, 'Only articles for my role')), results, topics);
+  drawTopics();
+  search.focus();
+}
+
+async function helpArticleView(view, slug, anchor, alive) {
+  const a = await helpArticle(slug);
+  if (!alive()) return;
+  clear(view);
+  let lockedUntil = 0; // after an explicit jump the scroll observer must not second-guess it (a short last section can never reach the top)
+  const jump = (id, smooth) => {
+    const el = document.getElementById('h-' + id);
+    if (!el) return;
+    lockedUntil = performance.now() + 1200;
+    history.replaceState(null, '', helpHref(slug, id));
+    el.scrollIntoView({ block: 'start', behavior: smooth ? 'smooth' : 'auto' });
+    setActive(id);
+  };
+  const nav = { slug, jump: (id) => jump(id, true) };
+  const tocLinks = new Map();
+  const setActive = (id) => { for (const [k, el] of tocLinks) { el.classList.toggle('active', k === id); if (k === id) el.setAttribute('aria-current', 'location'); else el.removeAttribute('aria-current'); } };
+  const toc = h('nav', { class: 'help-toc', 'aria-label': 'On this page' }, h('div', { class: 'help-heading', text: 'On this page' }),
+    a.toc.map((t) => { const link = h('a', { href: helpHref(slug, t.id), class: 'toc-l' + t.level, text: t.text, onclick: (e) => { e.preventDefault(); jump(t.id, true); } }); tocLinks.set(t.id, link); return link; }));
+  const link = (x, label) => (x ? h('a', { class: 'help-card', href: helpHref(x.slug) }, h('span', { class: 'small muted', text: label }), h('strong', { text: x.title })) : h('span'));
+  view.append(h('nav', { class: 'small crumbs', 'aria-label': 'Breadcrumb' }, h('a', { href: '#/help', text: 'Help center' }), ' \u203a ', a.topic),
+    h('div', { class: 'help-layout' },
+      h('article', { class: 'help-article' },
+        h('h1', { text: a.title }),
+        h('div', { class: 'row wrap small' }, audienceChip(a), h('span', { class: 'muted', text: `${a.minutes} min read` })),
+        h('p', { class: 'help-lead', text: a.summary }),
+        helpBlocks(a.blocks, nav),
+        a.related.length ? h('section', { class: 'help-related' }, h('h2', { text: 'Related' }), h('div', { class: 'help-cards' }, a.related.map((r) => link(r, 'Related')))) : null,
+        h('div', { class: 'help-prevnext' }, link(a.prev, '\u2039 Previous'), link(a.next, 'Next \u203a'))),
+      a.toc.length > 1 ? toc : null));
+  if (anchor) jump(anchor, false); else window.scrollTo(0, 0);
+  if ('IntersectionObserver' in window && a.toc.length) {
+    const io = new IntersectionObserver((entries) => { if (performance.now() < lockedUntil) return; const top = entries.filter((e) => e.isIntersecting).sort((x, y) => x.boundingClientRect.top - y.boundingClientRect.top)[0]; if (top) setActive(top.target.id.slice(2)); }, { rootMargin: '-70px 0px -70% 0px' });
+    for (const t of a.toc) { const el = document.getElementById('h-' + t.id); if (el) io.observe(el); }
+    if (!anchor) setActive(a.toc[0].id);
+  }
+}
+
+// ---- contextual help: a drawer on the right, opened with the ? button or the ? key
+const helpDrawer = { el: null, body: null, search: null, trigger: null, mode: 'context', back: null };
+function helpContext() {
+  const [a, b, c] = location.hash.replace(/^#\/?/, '').split('/');
+  if (a === 'p' && b) return TABS.some(([id]) => id === c) ? c : 'board';
+  return { dashboard: 'dashboard', mine: 'mine', team: 'team', users: 'users', '': 'dashboard' }[a || ''] || null;
+}
+function closeHelpDrawer(silent) {
+  const d = helpDrawer;
+  if (!d.el) return;
+  d.el.remove();
+  document.removeEventListener('keydown', onHelpKey);
+  d.el = d.body = d.search = null;
+  if (!silent && d.trigger && document.contains(d.trigger)) d.trigger.focus();
+  d.trigger = null;
+}
+function onHelpKey(e) {
+  if (e.key === 'Escape' && helpDrawer.el && !document.querySelector('.backdrop')) closeHelpDrawer();
+}
+function toggleHelpDrawer(trigger) {
+  if (helpDrawer.el) { closeHelpDrawer(); return; }
+  const d = helpDrawer;
+  d.trigger = trigger || document.activeElement;
+  const search = h('input', { type: 'search', placeholder: 'Search help\u2026', 'aria-label': 'Search help', autocomplete: 'off' });
+  const body = h('div', { class: 'help-drawer-body stack' });
+  const bar = h('div', { class: 'help-drawer-head' }, h('h2', { text: 'Help' }), h('span', { class: 'spacer' }), h('a', { class: 'btn small', href: '#/help', onclick: () => closeHelpDrawer(true) }, 'Help center'),
+    h('button', { class: 'btn ghost', 'aria-label': 'Close help', onclick: () => closeHelpDrawer() }, '\u2715'));
+  d.el = h('aside', { class: 'help-drawer', role: 'dialog', 'aria-label': 'Help', 'aria-modal': 'false' }, bar, h('div', { class: 'help-drawer-search' }, search), body);
+  d.body = body;
+  d.search = search;
+  const topbar = $('.topbar');
+  if (topbar) d.el.style.top = Math.max(0, topbar.getBoundingClientRect().bottom) + 'px'; // leave the top bar usable: the ? button closes it, Sign out stays reachable
+  document.body.append(d.el);
+  document.addEventListener('keydown', onHelpKey);
+  let timer;
+  let seq = 0;
+  const nav = { open: (slug, anchor) => showArticle(slug, anchor), leave: () => closeHelpDrawer(true) };
+  const empty = (text) => h('p', { class: 'small muted', text });
+  async function showContext() {
+    d.mode = 'context';
+    const ctx = helpContext();
+    const my = ++seq;
+    try {
+      const data = await api('/help', { query: { context: ctx || '' } });
+      if (my !== seq || !d.el) return;
+      clear(body);
+      put(body, h('div', { class: 'help-heading', text: ctx ? `Help for ${CONTEXT_LABEL[ctx]}` : 'Help topics' }),
+        data.items.length ? data.items.map(helpDrawerItem) : empty('No article is written for this page yet.'),
+        h('p', { class: 'small' }, h('a', { href: '#/help', onclick: () => closeHelpDrawer(true), text: 'Browse all help' })));
+    } catch (e) { clear(body); body.append(h('p', { class: 'error-text', text: e.message })); }
+  }
+  const helpDrawerItem = (a) => h('button', { type: 'button', class: 'help-item', dataset: { slug: a.slug }, onclick: () => showArticle(a.slug) }, h('strong', { text: a.title }), h('span', { class: 'small muted', text: a.summary }), h('span', { class: 'row small' }, audienceChip(a), h('span', { class: 'muted', text: `${a.minutes} min read` })));
+  async function showResults(q) {
+    d.mode = 'results';
+    const my = ++seq;
+    try {
+      const data = await api('/help', { query: { q } });
+      if (my !== seq || !d.el) return;
+      clear(body);
+      put(body, data.items.length ? data.items.map((r) => h('button', { type: 'button', class: 'help-result', dataset: { slug: r.slug }, onclick: () => showArticle(r.slug, r.section) },
+        h('strong', { text: r.title }), h('div', { class: 'small help-snippet' }, r.snippet.map((p) => (p.hit ? h('mark', { text: p.s }) : p.s))))) : empty(`Nothing matches every word of \u201c${q}\u201d.`));
+    } catch (e) { clear(body); body.append(h('p', { class: 'error-text', text: e.message })); }
+  }
+  async function showArticle(slug, anchor) {
+    const my = ++seq;
+    const back = d.mode === 'article' ? d.back : d.mode;
+    try {
+      const a = await helpArticle(slug);
+      if (my !== seq || !d.el) return;
+      d.mode = 'article';
+      d.back = back;
+      clear(body);
+      body.append(h('div', { class: 'row' }, h('button', { class: 'btn small', onclick: () => { search.value = ''; showContext(); } }, '\u2039 Back'), h('span', { class: 'spacer' }),
+        h('a', { class: 'small', href: helpHref(slug, anchor), onclick: () => closeHelpDrawer(true), text: 'Open full page' })),
+      h('article', { class: 'help-article compact' }, h('h1', { text: a.title }), h('div', { class: 'row wrap small' }, audienceChip(a), h('span', { class: 'muted', text: `${a.minutes} min read` })), helpBlocks(a.blocks, nav)));
+      body.scrollTop = 0;
+      if (anchor) { const el = body.querySelector('#h-' + CSS.escape(anchor)); if (el) el.scrollIntoView({ block: 'start' }); }
+    } catch (e) { clear(body); body.append(h('p', { class: 'error-text', text: e.message })); }
+  }
+  search.addEventListener('input', () => { clearTimeout(timer); const q = search.value.trim(); timer = setTimeout(() => (q ? showResults(q) : showContext()), 180); });
+  search.addEventListener('keydown', (e) => { if (e.key === 'Escape' && search.value) { e.stopPropagation(); search.value = ''; showContext(); } });
+  window.addEventListener('hashchange', function refresh() {
+    if (!d.el) { window.removeEventListener('hashchange', refresh); return; }
+    if (d.mode === 'context' && !search.value) showContext();
+  });
+  showContext();
+  search.focus();
+}
+document.addEventListener('keydown', (e) => {
+  if (e.key !== '?' || e.ctrlKey || e.metaKey || e.altKey || !state.me) return;
+  const el = document.activeElement;
+  if (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.isContentEditable || document.querySelector('.backdrop')) return;
+  e.preventDefault();
+  toggleHelpDrawer(el);
+});
 
 /* ============================== boot ============================== */
 async function boot() {

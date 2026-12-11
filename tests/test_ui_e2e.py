@@ -377,3 +377,227 @@ class SafetyTests(UiCase):
         self.assertEqual(page.evaluate("typeof window.__pwned"), "undefined")
         api(TOKENS["prem"], "DELETE", "/tasks/%s" % key)
         api(TOKENS["prem"], "DELETE", "/projects/XSS?confirm=XSS")
+
+
+class HelpCenterTests(UiCase):
+    """The Help center page, the contextual help drawer (press ?) and the two live widgets."""
+
+    def catalogue(self, user="prem", **query):
+        qs = "&".join("%s=%s" % kv for kv in query.items())
+        status, body = api(TOKENS[user], "GET", "/help" + ("?" + qs if qs else ""))
+        self.assertEqual(status, 200)
+        return body
+
+    def test_the_help_center_lists_every_article_grouped_by_topic(self):
+        data = self.catalogue()
+        page = self.open("bob", "#/dashboard")
+        page.get_by_role("link", name="Help center").click()
+        expect(page.locator("h1")).to_have_text("Help center")
+        expect(page.locator(".help-card")).to_have_count(len(data["items"]))
+        expect(page.locator(".help-topic h2")).to_have_text(data["topics"])
+        expect(page.locator(".nav-link.active")).to_have_text("Help center")
+        self.assertEqual(page.evaluate("document.activeElement.id"), "help-search")  # ready to type
+        self.assert_clean_text(page, "help center")
+
+    def test_search_highlights_what_matched_and_opens_the_right_section(self):
+        page = self.open("bob", "#/help")
+        page.get_by_label("Search help").fill("capacity")
+        results = page.locator(".help-result")
+        expect(results.first).to_contain_text("Workload and capacity")
+        expect(results.first.locator("mark").first).to_have_text("capacity")
+        expect(page.locator(".help-topics")).to_be_hidden()
+        results.first.click()
+        expect(page.locator(".help-article h1")).to_have_text("Workload and capacity")
+        page.get_by_role("link", name="Help center").first.click()
+        page.get_by_label("Search help").fill("zzzzqq")
+        expect(page.get_by_text("Nothing found")).to_be_visible()
+        page.get_by_label("Search help").press("Escape")
+        expect(page.locator(".help-topics")).to_be_visible()  # cleared: back to the topics
+
+    def test_a_plural_search_finds_the_singular(self):
+        page = self.open("bob", "#/help")
+        page.get_by_label("Search help").fill("dependencies")
+        expect(page.locator(".help-result", has_text="Dependencies and deadlocks")).to_be_visible()
+
+    def test_only_articles_for_my_role_hides_the_rest_and_the_others_are_marked(self):
+        page = self.open("erin", "#/help")  # a viewer
+        everything = page.locator(".help-card").count()
+        expect(page.locator(".help-card", has_text="Importing and exporting").get_by_text("Needs manager")).to_be_visible()
+        page.get_by_label("Only articles for my role").check()
+        self.assertLess(page.locator(".help-card").count(), everything)
+        expect(page.locator(".help-card", has_text="Importing and exporting")).to_have_count(0)
+        expect(page.locator(".help-card", has_text="Needs manager")).to_have_count(0)
+        page.get_by_label("Search help").fill("import")
+        expect(page.locator(".help-result", has_text="Importing and exporting")).to_have_count(0)
+
+    def test_an_article_has_navigation_a_contents_list_and_deep_links(self):
+        page = self.open("bob", "#/help/workflow")
+        expect(page.locator(".help-article h1")).to_have_text("The task workflow")
+        expect(page.locator(".help-toc a")).to_have_text(["Statuses and allowed moves", "Why a move was refused", "The Blocked status", "Reopening"])
+        expect(page.locator(".help-toc a.active")).to_have_text("Statuses and allowed moves")
+        page.get_by_role("link", name="Reopening").click()
+        self.assertTrue(page.evaluate("location.hash").endswith("/help/workflow/reopening"))
+        expect(page.locator(".help-toc a.active")).to_have_text("Reopening")
+        page.reload()  # the address alone reproduces the position
+        expect(page.locator("#h-reopening")).to_be_in_viewport()
+        expect(page.locator(".help-toc a.active")).to_have_text("Reopening")
+        expect(page.locator(".help-prevnext")).to_contain_text("Tasks, subtasks and comments")
+        page.locator(".help-prevnext a", has_text="Dependencies").click()
+        expect(page.locator(".help-article h1")).to_have_text("Dependencies and deadlocks")
+        self.assertIn("min read", page.locator(".help-article").inner_text())
+        page.get_by_role("link", name="Help center").first.click()
+        expect(page.locator("h1")).to_have_text("Help center")
+
+    def test_links_between_articles_and_to_pages_of_the_app_work(self):
+        page = self.open("bob", "#/help/getting-started")
+        page.locator(".help-article a", has_text="how it is worked out").click()
+        expect(page.locator(".help-article h1")).to_have_text("Workload and capacity")
+        page.goto(page.url.split("#")[0] + "#/help/getting-started")
+        expect(page.locator(".help-article a[target=_blank]")).to_have_count(0)  # nothing external here
+        self.assertEqual(page.locator(".help-article a").evaluate_all("els => els.filter(e => e.getAttribute('href').startsWith('javascript')).length"), 0)
+
+    def test_an_unknown_article_is_a_clean_not_found(self):
+        page = self.open("bob", "#/help/nope")
+        expect(page.get_by_role("heading", name="Not found")).to_be_visible()
+
+    def test_the_workflow_widget_is_the_servers_real_map(self):
+        meta = api(TOKENS["bob"], "GET", "/meta")[1]
+        labels = {"todo": "To do", "in_progress": "In progress", "in_review": "In review", "blocked": "Blocked", "done": "Done", "cancelled": "Cancelled"}
+        page = self.open("bob", "#/help/workflow")
+        for status in meta["statuses"]:
+            page.locator(".wf-row .wf-status[data-status=%s]" % status).click()
+            to = [labels[s] for s in meta["transitions"][status]]
+            came = [labels[s] for s in meta["statuses"] if status in meta["transitions"][s]]
+            expect(page.locator(".wf-line[data-list=to] .wf-status")).to_have_text([t + ("closed" if t in ("Done", "Cancelled") else "") for t in to] if to else [])
+            expect(page.locator(".wf-line[data-list=from] .wf-status")).to_have_text([t + ("closed" if t in ("Done", "Cancelled") else "") for t in came])
+            gated = page.locator(".wf-note[data-note=gated]")
+            expect(gated).to_have_count(1 if status in meta["blocker_gated_statuses"] else 0)
+        page.locator(".wf-row .wf-status[data-status=blocked]").click()
+        page.locator(".wf-line[data-list=to] .wf-status", has_text="In progress").click()  # hop along the map
+        expect(page.locator(".wf-row .wf-status[aria-pressed=true]")).to_have_text("In progress")
+        self.assertEqual(page.evaluate("document.activeElement.dataset.status"), "in_progress")  # focus follows, for keyboards
+        self.assert_clean_text(page, "workflow article")
+
+    def test_the_health_calculator_runs_the_real_rules_and_explains_mistakes(self):
+        page = self.open("bob", "#/help/health/try-the-rules")
+        widget = page.locator(".health-widget")
+        expect(widget.locator(".badge")).to_have_text("On track")
+        widget.get_by_label("Overdue", exact=True).fill("1")
+        expect(widget.locator(".badge")).to_have_text("At risk")
+        expect(widget.locator(".reasons li")).to_have_text(["1 task(s) overdue"])
+        widget.get_by_label("Overdue", exact=True).fill("5")  # 5 of 20 = 25%
+        expect(widget.locator(".badge")).to_have_text("Off track")
+        expect(widget.locator(".reasons li")).to_have_text(["5 of 20 open tasks are overdue"])
+        widget.get_by_label("Overdue", exact=True).fill("0")
+        widget.get_by_label("Days left (negative: past due)").fill("-3")
+        expect(widget.locator(".badge")).to_have_text("Off track")
+        expect(widget.locator(".reasons li").first).to_contain_text("has passed")
+        widget.get_by_label("Overdue", exact=True).fill("99")  # more overdue than open tasks
+        expect(widget.locator("[role=alert]")).to_contain_text("cannot be more than")
+        widget.get_by_label("Open tasks").fill("")
+        expect(widget.locator(".error-text")).to_contain_text("enter a whole number")
+        self.assert_clean_text(page, "health article")
+
+    def test_question_mark_opens_help_for_the_page_you_are_on(self):
+        expectations = {
+            "#/dashboard": "Help for the dashboard", "#/mine": "Help for My tasks", "#/team": "Help for Team workload",
+            "#/p/APP/board": "Help for the board", "#/p/APP/list": "Help for the list", "#/p/APP/timeline": "Help for the timeline",
+            "#/p/APP/milestones": "Help for milestones", "#/p/APP/reports": "Help for reports", "#/p/APP/activity": "Help for activity",
+            "#/p/APP/settings": "Help for project settings",
+        }
+        page = self.open("alice", "#/dashboard")
+        for hash_, heading in expectations.items():
+            page.evaluate("h => location.hash = h", hash_)
+            self.settle(page)
+            page.evaluate("document.activeElement && document.activeElement.blur()")  # focus is on the page, not in a box
+            page.keyboard.press("?")
+            expect(page.locator(".help-drawer .help-heading")).to_have_text(heading)
+            self.assertGreaterEqual(page.locator(".help-drawer .help-item").count(), 1, hash_)
+            page.keyboard.press("Escape")
+            expect(page.locator(".help-drawer")).to_have_count(0)
+        admin = self.open("prem", "#/users")  # admins only
+        self.settle(admin)
+        admin.evaluate("document.activeElement && document.activeElement.blur()")
+        admin.keyboard.press("?")
+        expect(admin.locator(".help-drawer .help-heading")).to_have_text("Help for Users and access")
+        expect(admin.locator(".help-drawer .help-item strong")).to_have_text(["Roles and permissions", "Managing users and tokens"])
+
+    def test_the_drawer_follows_the_page_reads_articles_and_goes_back(self):
+        page = self.open("bob", "#/p/APP/board")
+        self.settle(page)
+        page.get_by_role("button", name="Help (press ?)").click()
+        drawer = page.locator(".help-drawer")
+        expect(drawer.get_by_role("heading", name="Help", exact=True)).to_be_visible()
+        self.assertEqual(page.evaluate("document.activeElement.getAttribute('aria-label')"), "Search help")
+        drawer.locator(".help-item", has_text="The task workflow").click()
+        expect(drawer.locator("h1")).to_have_text("The task workflow")
+        expect(drawer.locator(".wf-row")).to_be_visible()  # the live widget works inside the drawer too
+        drawer.locator(".wf-status[data-status=done]").first.click()
+        expect(drawer.locator(".wf-line[data-list=to] .wf-status")).to_have_text(["To do", "In progress"])
+        drawer.get_by_role("button", name="\u2039 Back").click()
+        expect(drawer.locator(".help-heading")).to_have_text("Help for the board")
+        page.get_by_label("Filter cards").click()  # the page behind stays usable: no modal
+        page.get_by_label("Filter cards").fill("push")
+        expect(page.locator(".task-card", has_text="Push notifications")).to_be_visible()
+        # moving to another page while the drawer is open updates its list
+        page.evaluate("location.hash = '#/team'")
+        expect(drawer.locator(".help-heading")).to_have_text("Help for Team workload")
+        drawer.get_by_role("button", name="Workload and capacity").click()
+        drawer.get_by_role("link", name="Open full page").click()
+        expect(page.locator(".help-drawer")).to_have_count(0)
+        expect(page.locator(".help-article h1")).to_have_text("Workload and capacity")
+
+    def test_the_drawer_searches_and_links_inside_itself(self):
+        page = self.open("bob", "#/dashboard")
+        self.settle(page)
+        page.evaluate("document.activeElement && document.activeElement.blur()")
+        page.keyboard.press("?")
+        drawer = page.locator(".help-drawer")
+        drawer.get_by_label("Search help").fill("critical path")
+        result = drawer.locator(".help-result").first
+        expect(result.locator("mark").first).to_be_visible()
+        result.click()
+        expect(drawer.locator("h1")).to_contain_text("Reports")
+        drawer.locator("a.help-link", has_text="dependency").first.click()  # an article link opens in the drawer, not the page
+        expect(drawer.locator("h1")).to_have_text("Dependencies and deadlocks")
+        self.assertIn("#/dashboard", page.evaluate("location.hash"))
+        drawer.get_by_label("Search help").fill("something")
+        drawer.get_by_label("Search help").press("Escape")  # clears the search first ...
+        expect(drawer.get_by_label("Search help")).to_have_value("")
+        expect(drawer).to_be_visible()
+        drawer.get_by_role("button", name="Close help").click()  # ... and the button closes it
+        expect(drawer).to_have_count(0)
+
+    def test_the_question_mark_key_is_left_alone_while_typing_or_in_dialogs(self):
+        page = self.open("alice", "#/p/APP/board")
+        self.settle(page)
+        page.get_by_label("Filter cards").fill("what?")
+        expect(page.locator(".help-drawer")).to_have_count(0)
+        expect(page.get_by_label("Filter cards")).to_have_value("what?")
+        page.get_by_role("button", name="+ New task").click()
+        page.locator(".modal").press("?")
+        expect(page.locator(".help-drawer")).to_have_count(0)  # not over a dialog
+
+    def test_closing_returns_focus_and_signing_out_removes_the_drawer(self):
+        page = self.open("bob", "#/dashboard")
+        button = page.get_by_role("button", name="Help (press ?)")
+        button.click()
+        page.keyboard.press("Escape")
+        self.assertEqual(page.evaluate("document.activeElement.getAttribute('aria-label')"), "Help (press ?)")
+        button.click()
+        expect(page.locator(".help-drawer")).to_be_visible()
+        page.get_by_role("button", name="Sign out").click()
+        expect(page.locator(".help-drawer")).to_have_count(0)
+        page.locator("body").press("?")
+        expect(page.locator(".help-drawer")).to_have_count(0)  # nobody signed in: no help drawer on the login screen
+
+    def test_layout_holds_on_a_phone(self):
+        page = self.open("bob", viewport={"width": 390, "height": 800})
+        for hash_ in ("#/help", "#/help/health/try-the-rules", "#/help/workflow", "#/help/csv"):
+            page.evaluate("h => location.hash = h", hash_)
+            self.settle(page)
+            self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth - window.innerWidth"), 1, hash_)
+        page.get_by_role("button", name="Help (press ?)").click()
+        box = page.locator(".help-drawer").bounding_box()
+        self.assertLessEqual(box["width"], 390)
+        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth - window.innerWidth"), 1)
