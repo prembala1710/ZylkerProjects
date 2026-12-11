@@ -29,6 +29,9 @@ Tasks are addressed by key (`WEB-12`), projects by key (`WEB`), users by numeric
 | `GET /api/health` | public | `{"status": "ok", "version": ...}` - for load balancers |
 | `GET /api/meta` | viewer | Enumerations, the workflow transition map, server `today` and timezone |
 | `GET /api/me` | viewer | The authenticated user |
+| `GET /api/help` | viewer | The in-app help articles in reading order: `{items, topics, query, contexts}`; each item has `slug`, `title`, `summary`, `topic`, `audience` (the lowest role the article is written for), `minutes` and `contexts`. `?q=` searches (every word must match the start of a word; title beats heading beats summary beats body) and adds a highlighted `snippet` and the `section` to open; `?context=board` keeps the articles written for that page; `?audience=me` keeps those your role can use |
+| `GET /api/help/{slug}` | viewer | One article as a block tree (`blocks`, `toc`) the UI draws without parsing markup, plus `related`, `prev` and `next`. 404 `help_article_not_found` |
+| `GET /api/help/tools/health-check` | viewer | Runs the real project-health rules on numbers you supply, so the help can show what tips a project over: `?open=` `?overdue=` `?critical_overdue=` `?flagged_blocked=` `?waiting_late=` `?progress=` `?length_days=` `?days_left=`. Returns `{status, reasons, elapsed_pct, inputs}`; a count larger than the number of open tasks is a 422 |
 
 ## Users
 
