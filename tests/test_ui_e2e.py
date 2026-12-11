@@ -377,3 +377,222 @@ class SafetyTests(UiCase):
         self.assertEqual(page.evaluate("typeof window.__pwned"), "undefined")
         api(TOKENS["prem"], "DELETE", "/tasks/%s" % key)
         api(TOKENS["prem"], "DELETE", "/projects/XSS?confirm=XSS")
+
+
+class ApiReferenceTests(UiCase):
+    """The in-app API reference: generated from the server's route table, with a working "Try it" panel."""
+
+    def catalogue(self, user="prem"):
+        status, body = api(TOKENS[user], "GET", "/docs")
+        self.assertEqual(status, 200)
+        return body
+
+    def item(self, page, endpoint_id):
+        return page.locator('.api-item[data-id="%s"]' % endpoint_id)
+
+    def test_everyone_gets_the_reference_and_the_list_is_the_servers_real_one(self):
+        total = self.catalogue()["endpoint_count"]
+        self.assertGreater(total, 40)
+        for user in ("erin", "bob", "alice", "prem"):
+            page = self.open(user, "#/dashboard")
+            page.get_by_role("link", name="API reference").click()
+            expect(page.locator("h1")).to_have_text("API reference")
+            expect(page.locator(".api-item")).to_have_count(total)
+            expect(page.get_by_text("%d of %d endpoints" % (total, total))).to_be_visible()
+            expect(page.locator(".nav-link.active")).to_have_text("API reference")
+            expect(page.get_by_text("Getting started")).to_be_visible()
+            self.assert_clean_text(page, "api reference (%s)" % user)
+
+    def test_search_and_filters_narrow_the_list(self):
+        page = self.open("erin", "#/api")
+        total = page.locator(".api-item").count()
+        search = page.get_by_label("Search endpoints")
+        search.fill("burndown")
+        expect(page.locator(".api-item")).to_have_count(1)
+        expect(page.get_by_text("1 of %d endpoints" % total)).to_be_visible()
+        search.fill("milestone")  # matches the description too, not just the path
+        self.assertGreaterEqual(page.locator(".api-item").count(), 3)
+        search.fill("no such thing anywhere")
+        expect(page.get_by_text("No endpoint matches")).to_be_visible()
+        search.press("Escape")
+        expect(search).to_have_value("")
+        expect(page.locator(".api-item")).to_have_count(total)
+        page.get_by_role("button", name="DELETE", exact=True).click()
+        deletes = page.locator(".api-item")
+        self.assertTrue(0 < deletes.count() < total)
+        expect(deletes.locator(".api-method:not(.DELETE)")).to_have_count(0)
+        page.get_by_role("button", name="DELETE", exact=True).click()
+        # a viewer can hide everything they would be refused
+        page.get_by_label("Only what I can call").check()
+        callable_count = page.locator(".api-item").count()
+        self.assertTrue(0 < callable_count < total)
+        expect(page.locator(".api-item.locked")).to_have_count(0)
+        expect(page.locator(".api-item .chip", has_text="admin")).to_have_count(0)
+        page.get_by_label("Only what I can call").uncheck()
+        expect(page.locator(".api-item.locked").first).to_be_visible()  # otherwise they are shown, dimmed
+
+    def test_the_slash_key_jumps_to_the_search_box(self):
+        page = self.open("alice", "#/api")
+        page.locator(".api-item").first.focus()
+        page.keyboard.press("/")
+        self.assertEqual(page.evaluate("document.activeElement.id"), "api-search")
+        page.keyboard.type("a/b")  # a slash typed into the box is just text
+        expect(page.get_by_label("Search endpoints")).to_have_value("a/b")
+
+    def test_arrow_keys_move_through_the_list(self):
+        page = self.open("alice", "#/api")
+        page.get_by_label("Search endpoints").press("ArrowDown")
+        first = page.evaluate("document.activeElement.dataset.id")
+        page.keyboard.press("ArrowDown")
+        second = page.evaluate("document.activeElement.dataset.id")
+        self.assertNotEqual(first, second)
+        page.keyboard.press("ArrowUp")
+        self.assertEqual(page.evaluate("document.activeElement.dataset.id"), first)
+
+    def test_get_with_path_and_query_parameters_returns_the_real_answer_and_a_safe_snippet(self):
+        page = self.open("alice", "#/api")
+        self.item(page, "GET /api/projects/{key}/burndown").click()
+        expect(page.locator(".api-title")).to_have_text("/api/projects/{key}/burndown")
+        expect(page.get_by_text("Needs viewer \u00b7 you can call it")).to_be_visible()
+        panel = page.locator(".card", has_text="Try it").first
+        seen = []
+        page.on("request", lambda r: seen.append(r.url) if "/burndown" in r.url else None)
+        panel.get_by_role("button", name="Send request").click()  # {key} is still empty
+        expect(page.locator(".toast.error")).to_contain_text("{key}")
+        self.assertEqual(seen, [], "nothing may be sent while a path parameter is missing")
+        panel.get_by_label("{key}").fill("APP")
+        panel.get_by_label("?metric").fill("hours")
+        snippet = page.locator("pre[aria-label='Code snippet']")
+        expect(snippet).to_contain_text("/api/projects/APP/burndown?metric=hours")
+        expect(snippet).to_contain_text('Bearer $ZYLKER_TOKEN')
+        self.assertNotIn(TOKENS["alice"], snippet.inner_text())
+        panel.get_by_role("button", name="Send request").click()  # a GET asks for no confirmation
+        expect(page.locator(".api-status")).to_have_text("200 OK")
+        body = page.locator("pre[aria-label='Response body']").inner_text()
+        data = json.loads(body)
+        self.assertEqual((data["project"], data["metric"]), ("APP", "hours"))
+        self.assertEqual(len(seen), 1)
+        page.get_by_role("button", name="JavaScript").click()
+        expect(snippet).to_contain_text("await fetch(")
+        expect(snippet).to_contain_text('"Bearer " + token')
+        self.assertNotIn(TOKENS["alice"], snippet.inner_text())
+        self.assertNotIn(TOKENS["alice"], page.inner_text("body").replace("\n", ""))  # the token is nowhere on the page
+
+    def test_write_requests_ask_first_and_bad_json_never_leaves_the_browser(self):
+        page = self.open("alice", "#/api")
+        self.item(page, "POST /api/projects").click()
+        body = page.get_by_label("Request body")
+        self.assertEqual(json.loads(body.input_value()), {"key": "", "name": ""})  # prefilled from the notes
+        calls = []
+        page.on("request", lambda r: calls.append(r.method + " " + r.url.split("/api")[1]) if r.method == "POST" else None)
+        body.fill("{oops")
+        page.get_by_role("button", name="Send request").click()
+        expect(page.locator(".toast.error")).to_contain_text("not valid JSON")
+        expect(page.locator(".modal")).to_have_count(0)
+        body.fill('{"key": "", "name": ""}')
+        page.get_by_role("button", name="Send request").click()
+        expect(page.locator(".modal")).to_contain_text("real POST request to /api/projects as Alice Morgan (manager)")
+        page.get_by_role("button", name="Cancel").click()
+        self.assertEqual(calls, [])
+        page.get_by_role("button", name="Send request").click()
+        page.get_by_role("button", name="Send request").last.click()  # the dialog's own confirm button
+        expect(page.locator(".api-status")).to_have_text("422 Unprocessable Entity")
+        shown = json.loads(page.locator("pre[aria-label='Response body']").inner_text())
+        self.assertEqual(shown["error"]["code"], "validation_error")
+        self.assertEqual(calls, ["POST /projects"])
+        self.assertEqual(api(TOKENS["alice"], "GET", "/projects/")[0], 404)  # nothing was created
+
+    def test_what_you_cannot_call_is_marked_and_the_servers_403_is_shown(self):
+        page = self.open("erin", "#/api")
+        self.item(page, "POST /api/projects").click()
+        expect(page.get_by_text("Needs manager \u00b7 you are viewer")).to_be_visible()
+        expect(page.locator(".error-text", has_text="answered with 403")).to_be_visible()
+        page.get_by_role("button", name="Send request").click()
+        page.get_by_role("button", name="Send request").last.click()
+        expect(page.locator(".api-status")).to_have_text("403 Forbidden")
+        self.assertEqual(json.loads(page.locator("pre[aria-label='Response body']").inner_text())["error"]["code"], "insufficient_role")
+
+    def test_documented_sections_parameters_and_csv_bodies_are_shown(self):
+        page = self.open("alice", "#/api")
+        self.item(page, "GET /api/tasks").click()
+        expect(page.locator(".api-detail-block .cf-heading")).to_have_text("GET /api/tasks query parameters")
+        for name in ("?project", "?status", "?sort", "?limit", "?q"):
+            expect(page.get_by_label(name, exact=False).first).to_be_visible()
+        page.get_by_role("button", name="+ Add query parameter").click()
+        page.get_by_label("Extra parameter 1 name").fill("offset")
+        page.get_by_label("Extra parameter 1 value").fill("5")
+        expect(page.locator("pre[aria-label='Code snippet']")).to_contain_text("offset=5")
+        self.item(page, "POST /api/projects/{key}/import").click()
+        expect(page.get_by_label("Request body (CSV)")).to_be_visible()
+        page.get_by_label("Request body (CSV)").fill("key,title\nWEB-1,Hello")
+        expect(page.locator("pre[aria-label='Code snippet']")).to_contain_text("Content-Type: text/csv")
+        self.item(page, "POST /api/tasks/{key}/dependencies").click()
+        self.assertEqual(json.loads(page.get_by_label("Request body").input_value()), {"blocked_by": "WEB-1"})
+        self.item(page, "DELETE /api/projects/{key}").click()
+        expect(page.get_by_label("?confirm *")).to_be_visible()  # a required query parameter is marked
+
+    def test_the_selected_endpoint_is_in_the_address_and_survives_a_reload(self):
+        page = self.open("alice", "#/api?e=GET%20%2Fapi%2Fme")
+        expect(page.locator(".api-title")).to_have_text("/api/me")
+        expect(self.item(page, "GET /api/me")).to_have_class(re.compile("active"))
+        self.item(page, "GET /api/health").click()
+        self.assertIn("e=GET%20%2Fapi%2Fhealth", page.evaluate("location.hash"))
+        expect(page.get_by_text("Public: no token needed")).to_be_visible()
+        page.reload()
+        expect(page.locator(".api-title")).to_have_text("/api/health")
+        page.evaluate("location.hash = '#/api?e=GET%20%2Fapi%2Fnope'")  # an unknown endpoint falls back to the overview
+        expect(page.get_by_text("Getting started")).to_be_visible()
+
+    def test_public_endpoints_are_called_without_a_token(self):
+        page = self.open("alice", "#/api")
+        self.item(page, "GET /api/health").click()
+        seen = []
+        page.on("request", lambda r: seen.append(r.headers.get("authorization")) if r.url.endswith("/api/health") else None)
+        page.get_by_role("button", name="Send request").click()
+        expect(page.locator(".api-status")).to_have_text("200 OK")
+        self.assertEqual(seen, [None])
+        expect(page.locator("pre[aria-label='Code snippet']")).not_to_contain_text("Authorization")
+
+    def test_the_openapi_document_downloads(self):
+        page = self.open("erin", "#/api")
+        with page.expect_download() as download:
+            page.get_by_role("button", name="Download OpenAPI").click()
+        self.assertEqual(download.value.suggested_filename, "zylker-projects-openapi.json")
+        spec = json.load(open(download.value.path()))
+        self.assertEqual(spec["openapi"], "3.0.3")
+        self.assertEqual(sum(len(v) for v in spec["paths"].values()), self.catalogue("erin")["endpoint_count"])
+
+    def test_hostile_text_in_a_response_is_text_not_markup(self):
+        evil = "<img src=x onerror=window.__pwned=1>"
+        status, project = api(TOKENS["prem"], "GET", "/projects/INT")
+        original = project["description"]
+        self.addCleanup(lambda: api(TOKENS["prem"], "PATCH", "/projects/INT", {"description": original}))
+        self.assertEqual(api(TOKENS["prem"], "PATCH", "/projects/INT", {"description": evil})[0], 200)
+        page = self.open("alice", "#/api")
+        self.item(page, "GET /api/projects/{key}").click()
+        page.locator(".card", has_text="Try it").first.get_by_label("{key}").fill("INT")
+        page.get_by_role("button", name="Send request").click()
+        expect(page.locator("pre[aria-label='Response body']")).to_contain_text(evil)
+        self.assertEqual(page.locator("#view img").count(), 0)
+        self.assertEqual(page.evaluate("typeof window.__pwned"), "undefined")
+
+    def test_a_long_response_is_cut_not_dumped_into_the_page(self):
+        page = self.open("alice", "#/api")
+        self.item(page, "GET /api/tasks").click()
+        page.get_by_label("?limit").fill("200")
+        page.get_by_role("button", name="Send request").click()
+        expect(page.locator(".api-status")).to_have_text("200 OK")
+        self.assertLess(len(page.locator("pre[aria-label='Response body']").inner_text()), 100500)
+
+    def test_layout_holds_on_a_phone(self):
+        page = self.open("alice", viewport={"width": 390, "height": 800})
+        page.evaluate("location.hash = '#/api'")
+        page.wait_for_selector(".api-item")
+        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth - window.innerWidth"), 1)
+        self.item(page, "GET /api/projects/{key}/burndown").click()
+        self.assert_clean_text(page, "api reference on a phone")  # before sending: a real response may legitimately contain null
+        panel = page.locator(".card", has_text="Try it").first
+        panel.get_by_label("{key}").fill("APP")
+        panel.get_by_role("button", name="Send request").click()
+        expect(page.locator(".api-status")).to_have_text("200 OK")
+        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth - window.innerWidth"), 1)

@@ -262,6 +262,8 @@ function renderShell() {
     h('div', { class: 'nav-heading', text: 'Projects' }),
     h('div', { id: 'project-nav' }),
     hasRole('manager') ? h('button', { class: 'btn small', style: { margin: '8px 10px' }, onclick: openCreateProject }, '+ New project') : null,
+    h('div', { class: 'nav-heading', text: 'Developers' }),
+    h('a', { class: 'nav-link', href: '#/api', dataset: { route: 'api' } }, 'API reference'),
     hasRole('admin') ? h('div', { class: 'nav-heading', text: 'Admin' }) : null,
     hasRole('admin') ? h('a', { class: 'nav-link', href: '#/users', dataset: { route: 'users' } }, 'Users & access') : null);
 
@@ -280,7 +282,7 @@ function renderProjectNav() {
   highlightNav();
 }
 function highlightNav() {
-  const here = location.hash.replace(/^#\//, '');
+  const here = location.hash.replace(/^#\//, '').split('?')[0];
   for (const a of document.querySelectorAll('.nav-link[data-route]')) a.classList.toggle('active', here === a.dataset.route || here.startsWith(a.dataset.route + '/'));
 }
 
@@ -293,13 +295,14 @@ async function route() {
   const view = $('#view');
   if (!view) return;
   highlightNav();
-  const [a, b, c] = (location.hash.replace(/^#\/?/, '') || 'dashboard').split('/');
+  const [a, b, c] = (location.hash.replace(/^#\/?/, '').split('?')[0] || 'dashboard').split('/');
   try {
     if (a === 'p' && b) await projectView(view, b.toUpperCase(), c || 'board', alive);
     else if (a === 't' && b) { state.pendingTask = b.toUpperCase(); const t = await api('/tasks/' + state.pendingTask); location.replace('#/p/' + t.project + '/board'); }
     else if (a === 'mine') await myTasksView(view, alive);
     else if (a === 'team') await teamView(view, alive);
     else if (a === 'users' && hasRole('admin')) await usersView(view, alive);
+    else if (a === 'api') await apiReferenceView(view, alive);
     else await dashboardView(view, alive);
   } catch (e) {
     if (!alive() || !state.token) return;
@@ -1016,6 +1019,286 @@ function openCreateUser() {
   }) }, 'Create user');
   const m = openModal({ title: 'New user', narrow: true, content: h('div', { class: 'stack' }, field('Username', f.username), field('Display name', f.display_name), field('E-mail (optional)', f.email), h('div', { class: 'form-grid' }, field('Role', f.role), field('Weekly capacity (h)', f.weekly_capacity_hours))), footer: [h('button', { class: 'btn', onclick: () => m.close() }, 'Cancel'), create] });
 }
+
+/* ============================== API reference ============================== */
+// Built from GET /api/docs, which is generated from the server's real route table plus the notes in docs/API.md.
+// "Try it" sends real requests with the signed-in user's own token; snippets never contain the token itself.
+const METHOD_ORDER = ['GET', 'POST', 'PATCH', 'PUT', 'DELETE'];
+const apiRef = { catalogue: null, byId: new Map(), q: '', methods: new Set(), mine: false, forms: new Map(), selected: null, snippetTab: 'curl' };
+const canCall = (ep) => ep.public || ROLES.indexOf(state.me.role) >= ROLES.indexOf(ep.role);
+const shellQuote = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+const fmtBytes = (n) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} kB` : `${(n / 1048576).toFixed(1)} MB`);
+
+// `code`, **bold** and *italic* in the docs' notes become elements; everything else stays plain text (never markup).
+function inlineText(text) {
+  const out = [];
+  const re = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*\s][^*]*\*)/g;
+  let last = 0;
+  let m;
+  while ((m = re.exec(text))) {
+    if (m.index > last) out.push(text.slice(last, m.index));
+    const t = m[0];
+    if (t.startsWith('`')) out.push(h('code', { text: t.slice(1, -1) }));
+    else if (t.startsWith('**')) out.push(h('strong', { text: t.slice(2, -2) }));
+    else out.push(h('em', { text: t.slice(1, -1) }));
+    last = m.index + t.length;
+  }
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+}
+const paragraphs = (text) => text.split(/\n\s*\n/).map((p) => p.split('\n').filter((l) => !l.startsWith('|')).join(' ').trim()).filter(Boolean);
+const methodBadge = (m) => h('span', { class: 'api-method ' + m, text: m });
+const pathNodes = (path) => path.split(/(\{\w+\})/).filter(Boolean).map((part) => (part.startsWith('{') ? h('span', { class: 'api-param', text: part }) : part));
+
+function indexCatalogue(cat) {
+  apiRef.catalogue = cat;
+  apiRef.byId = new Map();
+  for (const g of cat.groups) for (const ep of g.endpoints) { ep.group = g.name; apiRef.byId.set(ep.id, ep); }
+}
+function formFor(ep) {
+  if (!apiRef.forms.has(ep.id)) {
+    const example = ep.body && ep.body.example && Object.keys(ep.body.example).length ? JSON.stringify(ep.body.example, null, 2) : '';
+    apiRef.forms.set(ep.id, { path: {}, query: {}, extra: [], body: ep.content_type === 'application/json' ? example : '' });
+  }
+  return apiRef.forms.get(ep.id);
+}
+function requestSpec(ep, form) {
+  const path = ep.path.replace(/\{(\w+)\}/g, (_, n) => (form.path[n] ? encodeURIComponent(form.path[n]) : `{${n}}`));
+  const qs = new URLSearchParams();
+  for (const q of ep.query_params) if (form.query[q.name]) qs.set(q.name, form.query[q.name]);
+  for (const x of form.extra) if (x.name.trim()) qs.set(x.name.trim(), x.value);
+  const body = ep.accepts_body && form.body.trim() !== '' ? form.body : null;
+  return {
+    method: ep.method, url: location.origin + path + (qs.toString() ? '?' + qs : ''), body, auth: !ep.public,
+    headers: body !== null ? { 'Content-Type': ep.content_type } : {}, missing: ep.path_params.filter((p) => !form.path[p.name]).map((p) => p.name),
+  };
+}
+function curlSnippet(spec) {
+  const lines = [`curl ${spec.method === 'GET' ? '' : '-X ' + spec.method + ' '}${shellQuote(spec.url)}`];
+  if (spec.auth) lines.push('-H "Authorization: Bearer $ZYLKER_TOKEN"');
+  for (const [k, v] of Object.entries(spec.headers)) lines.push('-H ' + shellQuote(`${k}: ${v}`));
+  if (spec.body !== null) lines.push('--data-raw ' + shellQuote(spec.body));
+  return lines.join(' \\\n  ');
+}
+function fetchSnippet(spec) {
+  const headers = [];
+  if (spec.auth) headers.push('    "Authorization": "Bearer " + token,');
+  for (const [k, v] of Object.entries(spec.headers)) headers.push(`    ${JSON.stringify(k)}: ${JSON.stringify(v)},`);
+  let body = null;
+  if (spec.body !== null) {
+    try { body = `JSON.stringify(${JSON.stringify(JSON.parse(spec.body), null, 2).replace(/\n/g, '\n  ')})`; } catch (e) { body = JSON.stringify(spec.body); }
+  }
+  return [spec.auth ? 'const token = "<your API token>";' : null, `const res = await fetch(${JSON.stringify(spec.url)}, {`, `  method: ${JSON.stringify(spec.method)},`,
+    headers.length ? '  headers: {\n' + headers.join('\n') + '\n  },' : null, body !== null ? `  body: ${body},` : null, '});', 'console.log(res.status, await res.text());'].filter((l) => l !== null).join('\n');
+}
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); toast('Copied', 'ok'); } catch (e) { toast('Copy is not available here; select the text and copy it', 'error'); }
+}
+
+async function apiReferenceView(view, alive) {
+  indexCatalogue(await api('/docs'));
+  if (!alive()) return;
+  clear(view);
+  const cat = apiRef.catalogue;
+  const wanted = new URLSearchParams(location.hash.split('?')[1] || '').get('e');
+  apiRef.selected = wanted && apiRef.byId.has(wanted) ? wanted : null;
+
+  const search = h('input', { type: 'search', id: 'api-search', placeholder: 'Search, e.g. milestone', 'aria-label': 'Search endpoints', autocomplete: 'off', value: apiRef.q });
+  const count = h('div', { class: 'small muted', 'aria-live': 'polite' });
+  const groupsBox = h('div', { class: 'apiref-groups' });
+  const detail = h('div', { class: 'apiref-detail stack' });
+
+  const chips = METHOD_ORDER.map((m) => {
+    const b = h('button', { type: 'button', class: 'api-chip ' + m, 'aria-pressed': String(apiRef.methods.has(m)), onclick: () => {
+      if (apiRef.methods.has(m)) apiRef.methods.delete(m); else apiRef.methods.add(m);
+      b.setAttribute('aria-pressed', String(apiRef.methods.has(m)));
+      drawList();
+    } }, m);
+    return b;
+  });
+  const mine = h('input', { type: 'checkbox', checked: apiRef.mine, onchange: (e) => { apiRef.mine = e.target.checked; drawList(); } });
+
+  const visible = (ep) => {
+    if (apiRef.methods.size && !apiRef.methods.has(ep.method)) return false;
+    if (apiRef.mine && !canCall(ep)) return false;
+    const words = apiRef.q.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const haystack = `${ep.id} ${ep.group} ${ep.notes}`.toLowerCase();
+    return words.every((w) => haystack.includes(w));
+  };
+  function drawList() {
+    clear(groupsBox);
+    let shown = 0;
+    for (const g of cat.groups) {
+      const eps = g.endpoints.filter(visible);
+      if (!eps.length) continue;
+      shown += eps.length;
+      put(groupsBox, h('div', { class: 'api-group-title', text: `${g.name} \u00b7 ${eps.length}` }), eps.map((ep) => h('button', {
+        type: 'button', class: 'api-item' + (apiRef.selected === ep.id ? ' active' : '') + (canCall(ep) ? '' : ' locked'), dataset: { id: ep.id },
+        title: (canCall(ep) ? '' : `Needs the ${ep.role} role. `) + (ep.summary || ep.id), 'aria-current': apiRef.selected === ep.id ? 'true' : null, onclick: () => select(ep.id),
+        onkeydown: (e) => {
+          if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+          const items = [...groupsBox.querySelectorAll('.api-item')];
+          const next = items[items.indexOf(e.currentTarget) + (e.key === 'ArrowDown' ? 1 : -1)];
+          if (next) { e.preventDefault(); next.focus(); }
+        },
+      }, methodBadge(ep.method), h('span', { class: 'api-path' }, pathNodes(ep.path)), ep.public ? h('span', { class: 'chip', text: 'public' }) : (canCall(ep) ? null : h('span', { class: 'chip', text: ep.role })))));
+    }
+    if (!shown) groupsBox.append(h('p', { class: 'small muted pad', text: 'No endpoint matches. Clear the search or the filters.' }));
+    count.textContent = `${shown} of ${cat.endpoint_count} endpoints`;
+  }
+  function select(id) {
+    apiRef.selected = id;
+    history.replaceState(null, '', id ? '#/api?e=' + encodeURIComponent(id) : '#/api');
+    drawList();
+    drawDetail();
+    detail.scrollIntoView({ block: 'nearest' });
+  }
+  search.addEventListener('input', () => { apiRef.q = search.value; drawList(); });
+  search.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { search.value = ''; apiRef.q = ''; drawList(); }
+    if (e.key === 'ArrowDown') { const first = groupsBox.querySelector('.api-item'); if (first) { e.preventDefault(); first.focus(); } }
+  });
+
+  function overview() {
+    const first = apiRef.byId.get('GET /api/me');
+    return h('div', { class: 'card stack' }, h('h2', { text: 'Getting started' }),
+      cat.docs_available ? null : h('p', { class: 'small muted', text: 'docs/API.md was not found next to the application, so descriptions are missing. The endpoint list itself is complete.' }),
+      cat.intro.map((p) => h('p', { class: 'small' }, inlineText(p))),
+      h('div', { class: 'cf-heading', text: 'Your first request' }),
+      h('pre', { class: 'code-block', text: curlSnippet({ method: 'GET', url: location.origin + '/api/me', auth: true, headers: {}, body: null }) }),
+      h('p', { class: 'small muted', text: 'Set ZYLKER_TOKEN to your API token first. Snippets here never contain your real token.' }),
+      first ? h('button', { class: 'btn primary', style: { alignSelf: 'flex-start' }, onclick: () => select(first.id) }, 'Try GET /api/me now') : null,
+      cat.errors.length ? h('div', { class: 'stack' }, h('div', { class: 'cf-heading', text: 'Errors' }),
+        h('table', { class: 'table' }, h('tbody', {}, cat.errors.map((e) => h('tr', {}, h('td', { class: 'nowrap' }, h('code', { text: e.status })), h('td', { class: 'small' }, inlineText(e.meaning))))))) : null);
+  }
+
+  function drawDetail() {
+    clear(detail);
+    const ep = apiRef.byId.get(apiRef.selected);
+    if (!ep) { detail.append(overview()); return; }
+    const form = formFor(ep);
+    const snippet = h('pre', { class: 'code-block', tabindex: '0', 'aria-label': 'Code snippet' });
+    const response = h('div', { class: 'stack', 'aria-live': 'polite' }, h('p', { class: 'small muted', text: 'Nothing sent yet.' }));
+    const tabButtons = ['curl', 'js'].map((id) => h('button', { type: 'button', class: 'btn small', 'aria-pressed': String(apiRef.snippetTab === id), onclick: () => { apiRef.snippetTab = id; refresh(); } }, id === 'curl' ? 'curl' : 'JavaScript'));
+    const refresh = () => {
+      const spec = requestSpec(ep, form);
+      snippet.textContent = apiRef.snippetTab === 'curl' ? curlSnippet(spec) : fetchSnippet(spec);
+      tabButtons.forEach((b, i) => b.setAttribute('aria-pressed', String(apiRef.snippetTab === ['curl', 'js'][i])));
+    };
+
+    const allowed = canCall(ep);
+    const access = ep.public ? h('span', { class: 'badge active', text: 'Public: no token needed' })
+      : h('span', { class: 'badge ' + (allowed ? 'on_track' : 'overdue'), text: allowed ? `Needs ${ep.role} \u00b7 you can call it` : `Needs ${ep.role} \u00b7 you are ${state.me.role}` });
+
+    const pathInputs = ep.path_params.map((p) => {
+      const input = h('input', { type: 'text', value: form.path[p.name] || '', required: true, autocomplete: 'off', placeholder: p.name === 'key' ? 'e.g. WEB' : '' });
+      input.addEventListener('input', () => { form.path[p.name] = input.value.trim(); refresh(); });
+      return { name: p.name, input, node: field(`{${p.name}} *`, input) };
+    });
+    const queryNodes = ep.query_params.map((q) => {
+      const input = h('input', { type: 'text', value: form.query[q.name] || '', autocomplete: 'off' });
+      input.addEventListener('input', () => { form.query[q.name] = input.value; refresh(); });
+      return field(`?${q.name}${q.required ? ' *' : ''}`, input);
+    });
+    const extraBox = h('div', { class: 'stack' });
+    const drawExtra = () => {
+      clear(extraBox);
+      form.extra.forEach((x, i) => {
+        const name = h('input', { type: 'text', value: x.name, placeholder: 'name', 'aria-label': `Extra parameter ${i + 1} name`, autocomplete: 'off' });
+        const value = h('input', { type: 'text', value: x.value, placeholder: 'value', 'aria-label': `Extra parameter ${i + 1} value`, autocomplete: 'off' });
+        name.addEventListener('input', () => { x.name = name.value; refresh(); });
+        value.addEventListener('input', () => { x.value = value.value; refresh(); });
+        extraBox.append(h('div', { class: 'opt-row api-extra' }, name, value, h('button', { type: 'button', class: 'btn small ghost', 'aria-label': `Remove extra parameter ${i + 1}`, onclick: () => { form.extra.splice(i, 1); drawExtra(); refresh(); } }, '\u2715')));
+      });
+    };
+    drawExtra();
+    const bodyInput = ep.accepts_body ? h('textarea', { class: 'code-input', rows: ep.content_type === 'text/csv' ? 8 : 7, spellcheck: 'false', value: form.body,
+      placeholder: ep.content_type === 'text/csv' ? 'key,title,status\n...' : '{ }' }) : null;
+    if (bodyInput) bodyInput.addEventListener('input', () => { form.body = bodyInput.value; refresh(); });
+
+    const send = h('button', { class: 'btn primary', onclick: () => guarded(send, async () => {
+      const spec = requestSpec(ep, form);
+      if (spec.missing.length) { toast(`Fill in ${spec.missing.map((n) => '{' + n + '}').join(', ')} first`, 'error'); (pathInputs.find((p) => !form.path[p.name]) || {}).input?.focus(); return; }
+      if (spec.body !== null && ep.content_type === 'application/json') {
+        try { JSON.parse(spec.body); } catch (e) { toast('The body is not valid JSON: ' + e.message, 'error'); bodyInput.focus(); return; }
+      }
+      if (ep.method !== 'GET') {
+        const ok = await confirmBox(`This sends a real ${ep.method} request to ${new URL(spec.url).pathname} as ${state.me.display_name} (${state.me.role}). It can change data.`, 'Send request', ep.method === 'DELETE');
+        if (!ok) return;
+      }
+      await sendTry(spec, response);
+    }) }, 'Send request');
+    const download = ep.method === 'GET' && /\.csv$/.test(ep.path) ? h('p', { class: 'small muted', text: 'This endpoint returns CSV; the response is shown as text here.' }) : null;
+
+    detail.append(h('div', { class: 'card stack' },
+      h('div', { class: 'row wrap' }, methodBadge(ep.method), h('h2', { class: 'api-title' }, pathNodes(ep.path)), h('span', { class: 'spacer' }), access),
+      h('div', { class: 'small muted', text: ep.group }),
+      ep.notes ? h('p', {}, inlineText(ep.notes)) : h('p', { class: 'small muted', text: 'No description in docs/API.md yet.' }),
+      ep.details.map((d) => h('div', { class: 'api-detail-block stack' }, h('div', { class: 'cf-heading', text: d.title }), paragraphs(d.text).map((p) => h('p', { class: 'small' }, inlineText(p))))),
+      allowed || ep.public ? null : h('p', { class: 'small error-text', text: `You are signed in as ${state.me.role}. This endpoint needs ${ep.role} or higher, so a request from here is answered with 403.` })),
+      h('div', { class: 'card stack' }, h('h3', { text: 'Try it' }),
+        pathInputs.length ? h('div', { class: 'form-grid' }, pathInputs.map((p) => p.node)) : null,
+        queryNodes.length ? h('div', { class: 'form-grid' }, queryNodes) : null,
+        h('div', { class: 'stack' }, extraBox, h('button', { type: 'button', class: 'btn small', style: { alignSelf: 'flex-start' }, onclick: () => { form.extra.push({ name: '', value: '' }); drawExtra(); refresh(); extraBox.querySelector('.api-extra:last-child input').focus(); } }, '+ Add query parameter')),
+        bodyInput ? field(ep.content_type === 'text/csv' ? 'Request body (CSV)' : 'Request body (JSON)', bodyInput, ep.body ? 'Fields: ' + ep.body.fields.map((f) => f.name + (f.required ? '' : '?')).join(', ') : null) : null,
+        download,
+        h('div', { class: 'row' }, send, h('span', { class: 'small muted', text: ep.method === 'GET' ? 'Reads only.' : 'Asks for confirmation first.' }))),
+      h('div', { class: 'card stack' }, h('h3', { text: 'Response' }), response),
+      h('div', { class: 'card stack' }, h('div', { class: 'row' }, h('h3', { text: 'Code' }), h('span', { class: 'spacer' }), tabButtons, h('button', { type: 'button', class: 'btn small', onclick: () => copyText(snippet.textContent) }, 'Copy')),
+        snippet, h('p', { class: 'small muted', text: ep.public ? 'This endpoint needs no token.' : 'Uses $ZYLKER_TOKEN: your real token is never put in a snippet.' })));
+    refresh();
+  }
+
+  async function sendTry(spec, box) {
+    clear(box);
+    box.append(h('p', { class: 'small muted', text: 'Waiting for the server\u2026' }));
+    const started = performance.now();
+    let res;
+    let text;
+    try {
+      res = await fetch(spec.url, { method: spec.method, headers: { ...(spec.auth ? { Authorization: 'Bearer ' + state.token } : {}), ...spec.headers }, body: spec.body === null ? undefined : spec.body });
+      text = await res.text();
+    } catch (e) { clear(box); box.append(h('p', { class: 'error-text', text: 'Could not reach the server.' })); return; }
+    const ms = Math.round(performance.now() - started);
+    const type = (res.headers.get('content-type') || '').split(';')[0];
+    let shown = text;
+    if (type === 'application/json' && text) { try { shown = JSON.stringify(JSON.parse(text), null, 2); } catch (e) { /* show it as received */ } }
+    const LIMIT = 100000;
+    const truncated = shown.length > LIMIT;
+    clear(box);
+    put(box, h('div', { class: 'row wrap' }, h('span', { class: 'api-status s' + Math.floor(res.status / 100), text: `${res.status} ${res.statusText || ''}`.trim() }),
+      h('span', { class: 'small muted', text: `${ms} ms \u00b7 ${fmtBytes(new Blob([text]).size)}${type ? ' \u00b7 ' + type : ''}` }), h('span', { class: 'spacer' }),
+      h('button', { type: 'button', class: 'btn small', onclick: () => copyText(shown) }, 'Copy')),
+    h('pre', { class: 'code-block', tabindex: '0', 'aria-label': 'Response body', text: res.status === 204 || shown === '' ? '(empty response)' : shown.slice(0, LIMIT) }),
+    truncated ? h('p', { class: 'small muted', text: `Showing the first ${LIMIT.toLocaleString()} of ${shown.length.toLocaleString()} characters.` }) : null);
+  }
+
+  async function downloadSpec() {
+    try {
+      const blob = await api('/openapi.json', { blob: true });
+      const url = URL.createObjectURL(blob);
+      const a = h('a', { href: url, download: 'zylker-projects-openapi.json' });
+      document.body.append(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  view.append(h('div', { class: 'page-head' }, h('div', { class: 'titles' }, h('h1', { text: 'API reference' }),
+    h('p', { class: 'muted', text: `${cat.endpoint_count} endpoints on ${location.origin}/api. Search, read, and try any of them with your own session. Press / to search.` })),
+    h('button', { class: 'btn', onclick: downloadSpec, title: 'OpenAPI 3.0 for Postman, Insomnia or Swagger UI' }, 'Download OpenAPI')),
+  h('div', { class: 'apiref' },
+    h('aside', { class: 'card apiref-side stack', 'aria-label': 'Endpoints' }, search, h('div', { class: 'row wrap' }, chips), h('label', { class: 'row small' }, mine, 'Only what I can call'), count, groupsBox),
+    detail));
+  drawList();
+  drawDetail();
+}
+// "/" jumps to the endpoint search from anywhere on the API reference page.
+document.addEventListener('keydown', (e) => {
+  if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey || !location.hash.startsWith('#/api')) return;
+  if (/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName) || document.querySelector('.backdrop')) return;
+  const box = $('#api-search');
+  if (box) { e.preventDefault(); box.focus(); box.select(); }
+});
 
 /* ============================== boot ============================== */
 async function boot() {

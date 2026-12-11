@@ -29,6 +29,8 @@ Tasks are addressed by key (`WEB-12`), projects by key (`WEB`), users by numeric
 | `GET /api/health` | public | `{"status": "ok", "version": ...}` - for load balancers |
 | `GET /api/meta` | viewer | Enumerations, the workflow transition map, server `today` and timezone |
 | `GET /api/me` | viewer | The authenticated user |
+| `GET /api/docs` | viewer | This reference as data: every endpoint with its method, path, minimum role, notes, path and query parameters and a request-body hint, grouped as in this file. Built from the live route table, so it always matches the code. Powers the in-app **API reference** page |
+| `GET /api/openapi.json` | viewer | The same catalogue as an OpenAPI 3.0.3 document (bearer security, parameters, request bodies, one shared `Error` response). Import it into Postman, Insomnia or Swagger UI; send your token as `Authorization: Bearer <token>` |
 
 ## Users
 
