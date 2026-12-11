@@ -556,3 +556,220 @@ class CustomFieldTests(UiCase):
             self.settle(page)
             overflow = page.evaluate("document.documentElement.scrollWidth - window.innerWidth")
             self.assertLessEqual(overflow, 1, "horizontal page overflow on %s" % r)
+
+
+class FieldDesignerTests(UiCase):
+    """Dropdown / date / yes-no fields, the live preview in the field designer, option renaming and drag-and-drop ordering."""
+
+    ADMIN = None
+
+    def make_field(self, key, kind, **extra):
+        status, body = api(TOKENS["prem"], "POST", "/project-fields", {"key": key, "label": extra.pop("label", key.replace("_", " ").title()), "type": kind, **extra})
+        self.assertEqual(status, 201, body)
+        self.addCleanup(lambda: api(TOKENS["prem"], "DELETE", "/project-fields/%s?confirm=%s" % (key, key)))
+        self.addCleanup(lambda: api(TOKENS["alice"], "PATCH", "/projects/INT", {"custom_fields": {key: None}}))  # runs first
+        return body
+
+    def field_keys(self):
+        return [f["key"] for f in api(TOKENS["prem"], "GET", "/project-fields")[1]["items"]]
+
+    def test_designer_builds_a_dropdown_with_a_live_preview_and_managers_pick_from_it(self):
+        self.addCleanup(lambda: api(TOKENS["alice"], "PATCH", "/projects/INT", {"custom_fields": {"phase": None}}))
+        self.addCleanup(lambda: api(TOKENS["prem"], "DELETE", "/project-fields/phase?confirm=phase"))
+        page = self.open("prem", "#/fields")
+        page.get_by_text("+ New field").click()
+        expect(page.locator(".cf-preview input")).to_have_count(1)  # a text field to begin with
+        page.get_by_label("Label").fill("Phase")
+        expect(page.locator(".cf-preview .field-name")).to_have_text("Phase")
+        page.locator(".modal select").first.select_option("select")
+        expect(page.locator(".cf-preview select")).to_have_count(1)
+        expect(page.locator(".opt-row")).to_have_count(2)
+        page.get_by_label("Choice 1 name").fill("Planned")
+        page.get_by_label("Choice 2 name").fill("Building")
+        page.get_by_label("Choice 2 colour").select_option("orange")
+        page.get_by_role("button", name="+ Add option").click()
+        page.get_by_label("Choice 3 name").fill("Live")
+        page.get_by_label("Choice 3 colour").select_option("green")
+        expect(page.locator(".cf-preview select option")).to_have_text(["\u2014 none \u2014", "Planned", "Building", "Live"])  # follows every keystroke
+        page.get_by_label("Move choice 3 up").click()
+        expect(page.locator(".cf-preview select option")).to_have_text(["\u2014 none \u2014", "Planned", "Live", "Building"])
+        page.locator(".cf-preview select").select_option("Live")  # the preview is a working control and typing in it does not rebuild it
+        expect(page.locator(".cf-preview select")).to_have_value("Live")
+        page.get_by_label("Description (optional)").fill("Where the work stands")
+        expect(page.locator(".cf-preview")).to_contain_text("Where the work stands")
+        page.get_by_label("Choice 3 name").fill("planned")  # repeats Planned ignoring case
+        page.get_by_role("button", name="Create field").click()
+        self.assertIn("same name", page.evaluate("document.activeElement.validationMessage"))
+        page.get_by_label("Choice 3 name").fill("Building")
+        page.get_by_role("button", name="Create field").click()
+        expect(page.locator(".toast.ok", has_text="Field created")).to_have_count(1)
+        row = page.locator("tr.cf-row", has_text="Phase")
+        expect(row.locator(".cf-opt")).to_have_text(["Planned", "Live", "Building"])
+        expect(row.locator(".cf-opt.cf-orange")).to_have_text("Building")
+        self.assert_clean_text(page, "project fields")
+        # a manager picks a value; it shows as a coloured chip in the project header
+        page = self.open("alice", "#/p/INT/settings")
+        self.settle(page)
+        expect(page.get_by_label("Phase").locator("option")).to_have_text(["\u2014 none \u2014", "Planned", "Live", "Building"])
+        page.get_by_label("Phase").select_option("Building")
+        page.get_by_role("button", name="Save changes").click()
+        expect(page.locator(".toast.ok")).to_contain_text("Project saved")
+        self.assertEqual(api(TOKENS["alice"], "GET", "/projects/INT")[1]["custom_fields"]["phase"], "Building")
+        self.settle(page)
+        expect(page.locator(".cf-summary .cf-opt.cf-orange")).to_have_text("Building")
+
+    def test_renaming_an_option_moves_the_projects_and_dropping_a_used_one_is_refused(self):
+        self.make_field("tier", "select", options=[{"label": "Gold", "color": "orange"}, {"label": "Silver", "color": "gray"}])
+        status, _ = api(TOKENS["alice"], "PATCH", "/projects/INT", {"custom_fields": {"tier": "Gold"}})
+        self.assertEqual(status, 200)
+        page = self.open("prem", "#/fields")
+        page.locator("tr.cf-row", has_text="Tier").get_by_role("button", name="Edit", exact=True).click()
+        expect(page.locator(".modal select[disabled]")).to_have_count(1)  # the type cannot change
+        expect(page.get_by_label("Choice 1 name")).to_have_value("Gold")
+        page.get_by_label("Choice 1 name").fill("Platinum")
+        page.get_by_label("Choice 1 colour").select_option("violet")
+        page.get_by_role("button", name="Save changes").click()
+        expect(page.locator(".toast.ok", has_text="Field saved")).to_have_count(1)
+        self.assertEqual(api(TOKENS["alice"], "GET", "/projects/INT")[1]["custom_fields"]["tier"], "Platinum")  # followed the rename
+        expect(page.locator("tr.cf-row", has_text="Tier").locator(".cf-opt.cf-violet")).to_have_text("Platinum")
+        # Platinum is in use now: removing it is refused with the projects named, and nothing changes
+        page.locator("tr.cf-row", has_text="Tier").get_by_role("button", name="Edit", exact=True).click()
+        page.get_by_label("Remove choice 1").click()
+        page.get_by_role("button", name="Save changes").click()
+        expect(page.locator(".toast.error")).to_contain_text("INT")
+        self.assertEqual([o["label"] for o in api(TOKENS["prem"], "GET", "/project-fields")[1]["items"][-1]["options"]], ["Platinum", "Silver"])
+        # the activity trail explains the rename
+        feed = api(TOKENS["prem"], "GET", "/activity")[1]["items"]
+        self.assertTrue(any(a["action"] == "project_field.updated" and a["details"].get("renamed_options") == {"Gold": "Platinum"} for a in feed))
+
+    @staticmethod
+    def save_settings(page):
+        """Click Save and wait for the server's answer and for the settings form to be drawn again.
+
+        Toasts linger, so they cannot tell one save from the next; and the form is rebuilt after every save, which
+        would swallow anything typed in the meantime."""
+        page.evaluate("document.querySelector('.cf-grid').dataset.stale = '1'")
+        with page.expect_response(lambda r: r.request.method == "PATCH" and r.url.endswith("/api/projects/INT")) as saved:
+            page.get_by_role("button", name="Save changes").click()
+        assert saved.value.status == 200, saved.value.status
+        page.wait_for_selector(".cf-grid:not([data-stale])")
+        page.wait_for_load_state("networkidle")
+
+    def test_date_and_yes_no_fields_on_the_project_settings(self):
+        self.make_field("kickoff", "date", label="Kick-off")
+        self.make_field("nda", "checkbox", label="NDA signed")
+        page = self.open("alice", "#/p/INT/settings")
+        self.settle(page)
+        expect(page.get_by_label("Kick-off")).to_have_attribute("type", "date")
+        expect(page.get_by_label("Kick-off")).to_have_attribute("min", "1900-01-01")
+        expect(page.get_by_label("NDA signed")).not_to_be_checked()
+        calls = []
+        page.on("request", lambda r: calls.append(r.post_data) if r.method == "PATCH" else None)
+        page.get_by_label("Client").fill("Initech")  # an untouched yes/no must not become a recorded "no"
+        self.save_settings(page)
+        self.assertNotIn("nda", calls[-1])
+        self.assertNotIn("kickoff", calls[-1])
+        self.addCleanup(lambda: api(TOKENS["alice"], "PATCH", "/projects/INT", {"custom_fields": {"client": None}}))
+        self.assertIsNone(api(TOKENS["alice"], "GET", "/projects/INT")[1]["custom_fields"]["nda"])
+        self.settle(page)
+        page.get_by_label("Kick-off").fill("2026-11-02")
+        page.get_by_label("NDA signed").check()
+        self.save_settings(page)
+        values = api(TOKENS["alice"], "GET", "/projects/INT")[1]["custom_fields"]
+        self.assertEqual((values["kickoff"], values["nda"]), ("2026-11-02", True))
+        self.settle(page)
+        expect(page.locator(".cf-summary")).to_contain_text("\u2713 Yes")
+        expect(page.locator(".cf-summary")).to_contain_text("2 Nov")
+        page.get_by_label("NDA signed").uncheck()  # ticked, then unticked: an explicit "no"
+        self.save_settings(page)
+        self.assertIs(api(TOKENS["alice"], "GET", "/projects/INT")[1]["custom_fields"]["nda"], False)
+        self.settle(page)
+        expect(page.locator(".cf-pair", has_text="NDA signed")).to_contain_text("No")
+        page.evaluate("location.hash = '#/p/INT/activity'")
+        self.settle(page)
+        expect(page.locator("#view")).to_contain_text("NDA signed: Yes \u2192 No")
+        self.assert_clean_text(page, "activity")
+
+    def test_the_designer_hides_required_for_a_yes_no_field_and_explains_dates(self):
+        page = self.open("prem", "#/fields")
+        page.get_by_text("+ New field").click()
+        page.locator(".modal select").first.select_option("checkbox")
+        expect(page.get_by_text("Required when creating a project")).to_be_hidden()
+        expect(page.locator(".cf-preview input[type=checkbox]")).to_have_count(1)
+        page.locator(".modal select").first.select_option("date")
+        expect(page.locator(".cf-preview input[type=date]")).to_have_count(1)
+        expect(page.get_by_text("between 1900 and 2100")).to_be_visible()
+        page.locator(".modal select").first.select_option("number")
+        expect(page.get_by_text("Required when creating a project")).to_be_visible()
+
+    def test_fields_are_reordered_with_the_arrows_and_by_dragging_and_everything_follows(self):
+        original = self.field_keys()
+        self.addCleanup(lambda: api(TOKENS["prem"], "POST", "/project-fields/reorder", {"keys": original}))
+        self.assertEqual(original[:3], ["client", "budget_usd", "wiki"])
+        page = self.open("prem", "#/fields")
+        expect(page.locator("tr.cf-row").first.locator(".mv-up")).to_be_disabled()
+        expect(page.locator("tr.cf-row").last.locator(".mv-down")).to_be_disabled()
+        page.get_by_role("button", name="Move Wiki up").click()
+        expect(page.locator(".toast.ok", has_text="Order saved")).to_have_count(1)
+        self.assertEqual(self.field_keys(), ["client", "wiki", "budget_usd"])
+        expect(page.locator("tr.cf-row code")).to_have_text(["client", "wiki", "budget_usd"])  # redrawn at once
+        self.assertEqual(page.evaluate("document.activeElement.getAttribute('aria-label')"), "Move Wiki up")  # focus stays on the control being used
+        page.get_by_role("button", name="Move Wiki up").click()
+        expect(page.locator("tr.cf-row code")).to_have_text(["wiki", "client", "budget_usd"])
+        self.assertEqual(self.field_keys(), ["wiki", "client", "budget_usd"])
+        # drag the last row onto the top of the first
+        page.locator("tr.cf-row[data-key=budget_usd] .drag-handle").drag_to(page.locator("tr.cf-row[data-key=wiki]"), target_position={"x": 60, "y": 3})
+        expect(page.locator("tr.cf-row code")).to_have_text(["budget_usd", "wiki", "client"])
+        expect(page.locator(".toast.ok", has_text="Order saved").last).to_be_visible()
+        self.assertEqual(self.field_keys(), ["budget_usd", "wiki", "client"])
+        self.assertEqual(page.locator(".cf-row.dragging, .cf-row.drop-before, .cf-row.drop-after").count(), 0)
+        # and drop below a row
+        target = page.locator("tr.cf-row[data-key=client]")
+        page.locator("tr.cf-row[data-key=budget_usd] .drag-handle").drag_to(target, target_position={"x": 60, "y": target.bounding_box()["height"] - 4})
+        expect(page.locator("tr.cf-row code")).to_have_text(["wiki", "client", "budget_usd"])
+        # the project form and the order of the real values follow
+        page = self.open("alice", "#/p/INT/settings")
+        self.settle(page)
+        self.assertEqual(page.locator(".cf-grid label.field").evaluate_all("els => els.map(e => e.firstChild.textContent.trim())"), ["Wiki", "Client", "Budget (USD)"])
+
+    def test_a_stale_order_is_refused_and_the_screen_reloads_the_real_list(self):
+        original = self.field_keys()
+        page = self.open("prem", "#/fields")
+        self.make_field("surprise", "text")  # another admin adds a field after this screen loaded
+        page.get_by_role("button", name="Move Wiki up").click()
+        expect(page.locator(".toast.error")).to_contain_text("every existing field")
+        expect(page.locator("tr.cf-row code")).to_have_text(original + ["surprise"])  # reloaded, nothing was moved
+        self.assertEqual(self.field_keys(), original + ["surprise"])
+
+    def test_viewers_and_managers_get_no_ordering_controls(self):
+        for user in ("alice", "erin"):
+            page = self.open(user, "#/p/INT/settings")
+            self.settle(page)
+            expect(page.locator(".drag-handle")).to_have_count(0)
+
+    def test_hostile_option_names_are_text_not_markup(self):
+        evil = "<img src=x onerror=window.__pwned=1>"
+        self.make_field("risk", "select", options=[evil, {"label": "Fine", "color": "green"}])
+        api(TOKENS["alice"], "PATCH", "/projects/INT", {"custom_fields": {"risk": evil}})
+        page = self.open("prem", "#/fields")
+        expect(page.locator("tr.cf-row", has_text="Risk").locator(".cf-opt").first).to_have_text(evil)
+        page.locator("tr.cf-row", has_text="Risk").get_by_role("button", name="Edit", exact=True).click()
+        expect(page.get_by_label("Choice 1 name")).to_have_value(evil)
+        expect(page.locator(".cf-preview select option").nth(1)).to_have_text(evil)
+        page.keyboard.press("Escape")
+        page = self.open("alice", "#/p/INT/board")
+        self.settle(page)
+        expect(page.locator(".cf-summary .cf-opt")).to_have_text(evil)
+        self.assertEqual(page.locator("#view img").count(), 0)
+        self.assertEqual(page.evaluate("typeof window.__pwned"), "undefined")
+
+    def test_the_designer_and_the_table_fit_a_phone(self):
+        self.make_field("phase", "select", options=[{"label": "Option number %d" % i, "color": "blue"} for i in range(12)])
+        page = self.open("prem", viewport={"width": 390, "height": 800})
+        page.evaluate("location.hash = '#/fields'")
+        self.settle(page)
+        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth - window.innerWidth"), 1)
+        page.locator("tr.cf-row", has_text="Phase").get_by_role("button", name="Edit", exact=True).click()
+        modal = page.locator(".modal")
+        self.assertLessEqual(modal.evaluate("e => e.scrollWidth - e.clientWidth"), 1, "the dialog must not scroll sideways")
+        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth - window.innerWidth"), 1)

@@ -40,7 +40,7 @@ class DefinitionTests(FieldsBase):
         items = self.ok(self.client("vera").get("/api/project-fields"))["items"]  # viewers can read
         self.assertEqual([i["key"] for i in items], ["client", "budget", "wiki"])
         meta = self.ok(self.client("vera").get("/api/meta"))
-        self.assertEqual(meta["project_field_types"], ["text", "number", "url"])
+        self.assertEqual(meta["project_field_types"], ["text", "number", "url", "select", "date", "checkbox"])
         self.assertEqual(meta["project_field_limits"]["max_fields"], 20)
 
     def test_only_admins_manage_definitions(self):
@@ -54,7 +54,7 @@ class DefinitionTests(FieldsBase):
         self.assertEqual(self.client().get("/api/project-fields").status, 401)
 
     def test_validation_reports_every_problem(self):
-        r = self.admin.post("/api/project-fields", {"key": "ok_key", "label": "", "type": "date", "bogus": 1})
+        r = self.admin.post("/api/project-fields", {"key": "ok_key", "label": "", "type": "map", "bogus": 1})
         d = r.json["error"]["details"]
         self.assertEqual(r.status, 422)
         self.assertEqual(sorted(d), ["bogus", "label", "type"])  # all reported in one response

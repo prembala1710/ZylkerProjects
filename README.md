@@ -22,8 +22,8 @@ standard library alone - **no packages to install, no build step** - and stores 
 - **Roles and an audit trail** - viewer / member / manager / admin, per-project membership, and a field-level history of every change.
 - **Zoho Cliq notifications** (optional) - assignments, completions, blockers, @mentions and a scheduled overdue digest.
 - **CSV import / export** - bring in a Jira-style export (with a dry run) or take your data out.
-- **Custom project fields** - admins define extra text, number and URL fields (a client, a budget, a wiki link); managers fill them in
-  per project (see [Custom project fields](#custom-project-fields)).
+- **Custom project fields** - admins design extra fields (text, number, URL, colour-coded dropdown, date, yes/no) in a drag-and-drop
+  field designer with a live preview; managers fill them in per project (see [Custom project fields](#custom-project-fields)).
 
 ## Quick start
 
@@ -77,6 +77,9 @@ and shown in the project header. At most 20 fields.
 | **Text** | One line of text | Maximum length (1-2000, default 255) |
 | **Number** | Integers or decimals | Decimal places (0-3, default 2), optional minimum and maximum |
 | **URL** | A web address | `http://` or `https://` only |
+| **Dropdown** | One of a fixed list of choices, each with a colour | 1-20 choices (1-40 characters each) in gray, blue, green, orange, red or violet |
+| **Date** | A calendar date | Years 1900-2100; picked with the browser's date picker |
+| **Yes / No** | A tick box | Cannot be required: a project can have *no answer yet*, which is different from an explicit *no* |
 
 - **Strict, server-side validation.** Wrong types, control characters, too many decimal places (refused, never rounded), values outside
   the range, and any URL that is not plain `http(s)` with a host name - `javascript:`, `data:`, `//host`, embedded passwords,
@@ -85,13 +88,20 @@ and shown in the project header. At most 20 fields.
   if it is `http(s)`.
 - **Required fields** must be filled in when a project is created and can never be cleared. Projects that existed before the field was
   made required stay editable until someone fills it in.
+- **A designer, not a form.** *Admin -> Project fields* shows the fields in the order managers will see them. Drag a row by its grip
+  (or use the arrows, which also work from the keyboard) to reorder; the order is saved at once and applies to the project form, the
+  header and the API. The *New field* dialog has a **live preview**: a working copy of the control that updates as you type, add
+  choices or change a rule.
+- **Dropdowns that can be edited safely.** Choices can be added, recoloured and reordered freely. **Renaming** a choice moves every
+  project that holds it to the new name; **removing** a choice that projects still use is refused (the projects are named), so a
+  value can never be left pointing at nothing.
 - **Safe changes.** The key and type of a field are permanent. A limit cannot be tightened past values projects already hold, and deleting
   a field needs the key typed back because it removes that value from every project.
 - **Audited.** Value changes appear in the project's activity feed (`Client: Acme -> Beta`); definition changes in the admin audit trail.
-- **Searchable.** The project search box also matches text and URL values.
+- **Searchable.** The project search box also matches text, URL, dropdown and date values.
 
-Databases created by an earlier release are upgraded automatically the first time they are opened (schema v1 to v2, in one transaction;
-a failed upgrade changes nothing).
+Databases created by an earlier release are upgraded automatically the first time they are opened (schema v1 to v2 to v3, each step in
+one transaction; a failed upgrade changes nothing). Upgraded fields keep the order they were listed in before.
 
 ## Roles
 
@@ -242,7 +252,7 @@ tests/                 unit, HTTP, CLI and browser tests
 ## Limitations and ideas for later
 
 Dependencies are finish-to-start and within one project; there are no custom fields on tasks (only on projects), recurring tasks, task templates or
-attachments; custom project fields cannot be reordered or filtered on yet; the burndown does not remember reopened tasks; the timeline draws no dependency arrows; SSO and per-project read
+attachments; custom project fields cannot be filtered on yet and a dropdown allows exactly one choice (no multi-select); the burndown does not remember reopened tasks; the timeline draws no dependency arrows; SSO and per-project read
 permissions would be the natural next steps for a larger organisation.
 
 *The files `anand` and `test.ds` at the repository root are pre-existing test artefacts and are not part of the application.*
