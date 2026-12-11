@@ -222,6 +222,11 @@ def create_project_field(ctx, req):
     return 201, project_fields.create_field(ctx, req.json())
 
 
+@route("POST", "/api/project-fields/reorder", role="admin")
+def reorder_project_fields(ctx, req):
+    return {"items": project_fields.reorder_fields(ctx, req.json())}
+
+
 @route("PATCH", "/api/project-fields/{field_key}", role="admin")
 def update_project_field(ctx, req, field_key):
     return project_fields.update_field(ctx, field_key, req.json())

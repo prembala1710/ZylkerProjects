@@ -5,10 +5,10 @@ from __future__ import annotations
 import sqlite3
 from contextlib import contextmanager
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
-# Added in schema v2. Shared by fresh databases (SCHEMA) and the v1 -> v2 migration so the two can never drift.
-PROJECT_FIELDS_SCHEMA = """
+# The project-field tables as schema v2 created them. Frozen: the v1 -> v2 migration must keep producing exactly this.
+PROJECT_FIELDS_SCHEMA_V2 = """
 CREATE TABLE project_fields (
     id INTEGER PRIMARY KEY,
     key TEXT NOT NULL UNIQUE,
@@ -36,8 +36,63 @@ CREATE TABLE project_field_values (
 CREATE INDEX idx_pfv_field ON project_field_values (field_id);
 """
 
+# Current shape (schema v3): adds the dropdown / date / yes-no types, a dropdown's options (JSON) and a display position.
+# Shared by fresh databases (SCHEMA) and the v2 -> v3 migration so the two can never drift.
+# A dropdown and a date are kept in text_value; a yes/no is kept in number_value as 1 or 0.
+PROJECT_FIELDS_SCHEMA = """
+CREATE TABLE project_fields (
+    id INTEGER PRIMARY KEY,
+    key TEXT NOT NULL UNIQUE,
+    label TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    type TEXT NOT NULL CHECK (type IN ('text','number','url','select','date','checkbox')),
+    description TEXT NOT NULL DEFAULT '',
+    required INTEGER NOT NULL DEFAULT 0 CHECK (required IN (0,1)),
+    max_length INTEGER CHECK (max_length IS NULL OR (max_length >= 1 AND max_length <= 2000)),
+    min_value REAL,
+    max_value REAL,
+    decimals INTEGER CHECK (decimals IS NULL OR (decimals >= 0 AND decimals <= 3)),
+    options TEXT,
+    position INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE project_field_values (
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    field_id INTEGER NOT NULL REFERENCES project_fields(id) ON DELETE CASCADE,
+    text_value TEXT,
+    number_value REAL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, field_id),
+    CHECK ((text_value IS NULL) <> (number_value IS NULL))
+);
+CREATE INDEX idx_pfv_field ON project_field_values (field_id);
+"""
+
+# v2 -> v3. SQLite cannot widen a CHECK constraint in place, so the two tables are rebuilt from the shared DDL above
+# (old ones renamed out of the way, rows copied, old ones dropped; children first so no cascade can fire).
+# Existing fields keep their order: position starts out equal to id, which is how they were listed before.
+UPGRADE_V2_TO_V3 = (
+    """
+DROP INDEX idx_pfv_field;
+ALTER TABLE project_field_values RENAME TO project_field_values_v2;
+ALTER TABLE project_fields RENAME TO project_fields_v2;
+"""
+    + PROJECT_FIELDS_SCHEMA
+    + """
+INSERT INTO project_fields (id, key, label, type, description, required, max_length, min_value, max_value, decimals,
+                            options, position, created_at, updated_at)
+    SELECT id, key, label, type, description, required, max_length, min_value, max_value, decimals,
+           NULL, id, created_at, updated_at FROM project_fields_v2;
+INSERT INTO project_field_values (project_id, field_id, text_value, number_value, updated_at)
+    SELECT project_id, field_id, text_value, number_value, updated_at FROM project_field_values_v2;
+DROP TABLE project_field_values_v2;
+DROP TABLE project_fields_v2;
+"""
+)
+
 # Each entry upgrades a database from version N to N + 1, inside one transaction.
-MIGRATIONS = {1: PROJECT_FIELDS_SCHEMA}
+MIGRATIONS = {1: PROJECT_FIELDS_SCHEMA_V2, 2: UPGRADE_V2_TO_V3}
 
 SCHEMA = """
 CREATE TABLE users (

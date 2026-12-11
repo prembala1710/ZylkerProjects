@@ -44,9 +44,9 @@ input[type=text], input[type=password], input[type=date], input[type=number], in
   width: 100%; padding: 6px 9px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
 textarea { min-height: 90px; resize: vertical; }
 input[type=checkbox] { width: auto; }
-label.field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); font-weight: 600; }
-label.field > * { font-weight: 400; color: var(--text); }
-label.field > .muted { color: var(--muted); }
+label.field, div.field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); font-weight: 600; }
+label.field > *, div.field > * { font-weight: 400; color: var(--text); }
+label.field > .muted, div.field > .muted { color: var(--muted); }
 .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
 .error-text { color: var(--bad); font-size: 13px; }
 
@@ -203,3 +203,24 @@ svg.chart { width: 100%; height: auto; display: block; } svg.chart text { fill: 
 .cf-pair dd { margin: 0; min-width: 0; overflow-wrap: anywhere; } /* a long unbroken value must wrap, not widen the page */
 .cf-link { display: inline-block; max-width: min(300px, 100%); vertical-align: bottom; }
 code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; background: var(--gray-soft); padding: 1px 5px; border-radius: 4px; }
+
+/* custom project fields: dropdown chips, yes/no, the field designer */
+.cf-opt { display: inline-block; max-width: 100%; padding: 0 9px; border-radius: 999px; font-size: 12px; font-weight: 600; line-height: 20px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
+.cf-gray { background: var(--gray-soft); color: var(--gray); } .cf-blue { background: var(--info-soft); color: var(--info); }
+.cf-green { background: var(--ok-soft); color: var(--ok); } .cf-orange { background: var(--warn-soft); color: var(--warn); }
+.cf-red { background: var(--bad-soft); color: var(--bad); } .cf-violet { background: var(--violet-soft); color: var(--violet); }
+.cf-opts { display: flex; flex-wrap: wrap; gap: 4px; max-width: 360px; }
+.cf-yes { color: var(--ok); font-weight: 600; }
+input.cf-check { width: 18px; height: 18px; margin: 2px 0; }
+.cf-preview { display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 1px dashed var(--border); border-radius: var(--radius); background: var(--surface-2); }
+.opt-list { display: flex; flex-direction: column; gap: 6px; }
+.opt-row { display: grid; grid-template-columns: 104px minmax(0, 1fr) auto auto auto; gap: 6px; align-items: center; }
+select.opt-color { font-weight: 600; }
+.cf-table td.drag-cell { width: 26px; padding-right: 0; }
+.drag-handle { display: inline-block; cursor: grab; color: var(--muted); user-select: none; letter-spacing: -3px; }
+.cf-row[draggable=true] { cursor: default; }
+.cf-row.dragging { opacity: .4; }
+.cf-row.drop-before > td { box-shadow: inset 0 3px 0 var(--primary); }
+.cf-row.drop-after > td { box-shadow: inset 0 -3px 0 var(--primary); }
+.cf-order-hint { margin: 0; padding: 8px 14px; border-top: 1px solid var(--border); }

@@ -44,7 +44,7 @@ Tasks are addressed by key (`WEB-12`), projects by key (`WEB`), users by numeric
 
 | Endpoint | Role | Notes |
 |---|---|---|
-| `GET /api/projects` | viewer | `?status=a,b` `?q=` (matches name, key and the text/URL custom fields) `?member=me` `?include_archived=true`. Archived are hidden by default |
+| `GET /api/projects` | viewer | `?status=a,b` `?q=` (matches name, key and the text, URL, dropdown and date custom fields) `?member=me` `?include_archived=true`. Archived are hidden by default |
 | `POST /api/projects` | manager | `{key, name, description?, status?, owner?, start_date?, due_date?, members?: [username], custom_fields?: {field_key: value}}`. Key: 2-10 chars, letters/digits, starts with a letter. Required [custom fields](#project-custom-fields) must be supplied |
 | `GET /api/projects/{key}` | viewer | Includes `members`, `task_counts` and `custom_fields` (`{field_key: value \| null}` with an entry for every defined field) |
 | `PATCH /api/projects/{key}` | manager | A project cannot be set to `completed` while it has open tasks. `custom_fields` is merged: only the keys you send change, `null` (or an empty string) clears one |
@@ -69,9 +69,10 @@ Organisation-wide extra fields that every project can carry. Admins define them;
 
 | Endpoint | Role | Notes |
 |---|---|---|
-| `GET /api/project-fields` | viewer | All definitions, oldest first |
-| `POST /api/project-fields` | admin | `{key, label, type, description?, required?, max_length?, min_value?, max_value?, decimals?}`. At most 20 fields |
-| `PATCH /api/project-fields/{field_key}` | admin | Any of `label`, `description`, `required`, `max_length`, `min_value`, `max_value`, `decimals`. `key` and `type` can never change. A limit cannot be tightened past values projects already hold (409 `existing_values_invalid`) |
+| `GET /api/project-fields` | viewer | All definitions, in the order admins arranged them (new fields go last) |
+| `POST /api/project-fields` | admin | `{key, label, type, description?, required?, max_length?, min_value?, max_value?, decimals?, options?}`. At most 20 fields. A `select` field needs `options` |
+| `POST /api/project-fields/reorder` | admin | `{keys: [field_key, ...]}`: every existing key exactly once, in the new order. Returns `{items}` in that order. 422 if the list is stale (a field was added or deleted meanwhile) |
+| `PATCH /api/project-fields/{field_key}` | admin | Any of `label`, `description`, `required`, `max_length`, `min_value`, `max_value`, `decimals`, `options`. `key` and `type` can never change. A limit cannot be tightened past values projects already hold, and an option cannot be removed while a project holds it (409 `existing_values_invalid`) |
 | `DELETE /api/project-fields/{field_key}` | admin | Also removes the field's value from every project. Requires `?confirm=<field_key>` |
 
 Definition fields: `key` (2-40 chars, lower-case letters, digits and `_`, starting with a letter) is the stable identifier used in
@@ -82,6 +83,15 @@ Definition fields: `key` (2-40 chars, lower-case letters, digits and `_`, starti
 | `text` | One line of text, no control characters | `max_length` 1-2000 (default 255) |
 | `number` | A JSON number (not a string) | `min_value`, `max_value` (within +/-1e12), `decimals` 0-3 (default 2). More decimal places than allowed are refused, never rounded |
 | `url` | An absolute `http://` or `https://` address, up to 2000 chars | none |
+| `select` | One of the field's options, as a string. Matched ignoring case and stored with the option's own capitalisation | `options` (required): 1-20 options, see below |
+| `date` | A real calendar date as `YYYY-MM-DD`, years 1900-2100 | none |
+| `checkbox` | `true` or `false` (a JSON boolean). `null` clears it, which is different from `false` | none. A checkbox cannot be `required`: *no* is an answer too |
+
+**Dropdown options** are `[{"label": "Gold", "color": "orange"}, ...]` (a bare string is a label with the default colour). A label is 1-40
+characters, one line, unique ignoring case; `color` is one of `gray` (default), `blue`, `green`, `orange`, `red`, `violet`. The list order is
+the order people see. When editing, replace the whole list; to **rename** an option add `"was": "<old label>"` to it and every project
+holding the old label follows the new one (`{"label": "Platinum", "was": "Gold"}`). Dropping an option that projects still use is refused
+with 409 `existing_values_invalid` naming those projects; recolouring, reordering and adding options never touch values.
 
 URLs must have a host name (use the punycode form for internationalised names), and must not contain a username or password,
 whitespace, backslashes or quotes. Other schemes such as `javascript:` or `data:` are refused.
@@ -91,7 +101,7 @@ when a field was made required are left alone until someone edits that field, so
 
 Every problem is reported at once, keyed `custom_fields.<field_key>` in the 422 `details`. Changes to values appear in the project's
 activity feed as `custom_fields.<field_key>: old -> new`; changes to definitions appear in the admin audit trail
-(`project_field.created`, `.updated`, `.deleted`).
+(`project_field.created`, `.updated`, `.reordered`, `.deleted`).
 
 ## Tasks
 

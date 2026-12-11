@@ -175,7 +175,8 @@ async function guarded(button, fn) {
 }
 
 /* ============================== custom project fields ============================== */
-const FIELD_TYPE_LABEL = { text: 'Text', number: 'Number', url: 'URL' };
+const FIELD_TYPE_LABEL = { text: 'Text', number: 'Number', url: 'URL', select: 'Dropdown', date: 'Date', checkbox: 'Yes / No' };
+const COLOR_LABEL = { gray: 'Gray', blue: 'Blue', green: 'Green', orange: 'Orange', red: 'Red', violet: 'Violet' };
 const fieldLabel = (key) => { const f = state.fields.find((x) => x.key === key); return f ? f.label : key; };
 const fmtNumber = (n, decimals) => new Intl.NumberFormat(undefined, { maximumFractionDigits: decimals ?? 3 }).format(n);
 const decimalPlaces = (text) => { const m = /^-?\d*\.(\d+)$/.exec(text); return m ? m[1].length : 0; };
@@ -183,9 +184,18 @@ const decimalPlaces = (text) => { const m = /^-?\d*\.(\d+)$/.exec(text); return 
 function safeUrl(value) {
   try { const u = new URL(value); return u.protocol === 'http:' || u.protocol === 'https:' ? u.href : null; } catch (e) { return null; }
 }
+// A dropdown value is shown as a coloured chip. The colour class comes from a fixed list, never from stored text.
+function optionChip(def, label) {
+  const option = (def.options || []).find((o) => o.label === label);
+  const color = option && COLOR_LABEL[option.color] ? option.color : 'gray';
+  return h('span', { class: 'cf-opt cf-' + color, text: label });
+}
 function fieldValue(def, value) {
   if (value === null || value === undefined || value === '') return h('span', { class: 'muted', text: '\u2014' });
   if (def.type === 'number') return h('span', { text: fmtNumber(value, def.decimals) });
+  if (def.type === 'checkbox') return h('span', { class: value ? 'cf-yes' : 'muted', text: value ? '\u2713 Yes' : 'No' });
+  if (def.type === 'select') return optionChip(def, value);
+  if (def.type === 'date') return h('span', { text: fmtDate(value) });
   if (def.type === 'url') {
     const href = safeUrl(value);
     return href ? h('a', { href, target: '_blank', rel: 'noopener noreferrer nofollow', class: 'cf-link ellipsis', title: value, text: value }) : h('span', { text: value });
@@ -195,21 +205,32 @@ function fieldValue(def, value) {
 function fieldRules(def) {
   if (def.type === 'text') return `Up to ${def.max_length} characters`;
   if (def.type === 'url') return 'http:// or https:// address';
+  if (def.type === 'date') return 'A calendar date';
+  if (def.type === 'checkbox') return 'Ticked or not';
+  if (def.type === 'select') return `Pick one of ${plural((def.options || []).length, 'option')}`;
   const bits = [def.decimals === 0 ? 'Whole numbers' : `Up to ${plural(def.decimals, 'decimal place')}`];
   if (def.min_value !== null) bits.push('min ' + fmtNumber(def.min_value, def.decimals));
   if (def.max_value !== null) bits.push('max ' + fmtNumber(def.max_value, def.decimals));
   return bits.join(', ');
 }
+// The rules cell of the admin table: a dropdown shows its options as the chips people will see.
+const fieldRulesNode = (def) => (def.type === 'select' ? h('div', { class: 'cf-opts' }, (def.options || []).map((o) => optionChip(def, o.label))) : fieldRules(def));
 // The browser checks these constraints first for instant feedback; the server re-checks all of them.
 function fieldControl(def, value, required) {
   const shown = value === null || value === undefined ? '' : value;
   const common = { value: shown, required, autocomplete: 'off', 'aria-describedby': null };
+  const limits = state.meta.project_field_limits;
   if (def.type === 'number') {
     const el = h('input', { ...common, type: 'number', step: 'any', min: def.min_value, max: def.max_value, inputmode: def.decimals ? 'decimal' : 'numeric' });
     el.addEventListener('input', () => el.setCustomValidity(decimalPlaces(el.value) > def.decimals ? (def.decimals ? `At most ${plural(def.decimals, 'decimal place')}` : 'Whole numbers only') : ''));
     return el;
   }
-  if (def.type === 'url') return h('input', { ...common, type: 'url', maxlength: state.meta.project_field_limits.max_url_length, placeholder: 'https://', inputmode: 'url', spellcheck: 'false', pattern: 'https?://.+', title: 'A web address starting with http:// or https://' });
+  if (def.type === 'url') return h('input', { ...common, type: 'url', maxlength: limits.max_url_length, placeholder: 'https://', inputmode: 'url', spellcheck: 'false', pattern: 'https?://.+', title: 'A web address starting with http:// or https://' });
+  if (def.type === 'select') {
+    return h('select', { required, value: shown }, h('option', { value: '' }, required ? 'Choose\u2026' : '\u2014 none \u2014'), (def.options || []).map((o) => h('option', { value: o.label }, o.label)));
+  }
+  if (def.type === 'date') return h('input', { ...common, type: 'date', min: `${limits.min_year}-01-01`, max: `${limits.max_year}-12-31` });
+  if (def.type === 'checkbox') return h('input', { type: 'checkbox', class: 'cf-check', checked: value === true });
   return h('input', { ...common, type: 'text', maxlength: def.max_length });
 }
 // One input per defined field. A required field only blocks saving when the project has (or is getting) a value,
@@ -226,7 +247,10 @@ function customFieldsEditor(values, { creating, disabled }) {
   }
   return { controls, node };
 }
-function readControl(def, el) {
+// A yes/no has three states. A project nobody answered for stays "no answer" (null) until the box is ticked;
+// unticking a box that was ticked records an explicit "no".
+function readControl(def, el, before) {
+  if (def.type === 'checkbox') return el.checked ? true : (before === null || before === undefined ? null : false);
   const raw = el.value.trim();
   if (raw === '') return null;
   return def.type === 'number' ? Number(raw) : raw;
@@ -235,8 +259,8 @@ function readControl(def, el) {
 function collectCustom(controls, current) {
   const out = {};
   for (const [key, { def, el }] of Object.entries(controls)) {
-    const value = readControl(def, el);
     const before = current && current[key] !== undefined ? current[key] : null;
+    const value = readControl(def, el, before);
     if (value !== before) out[key] = value;
   }
   return out;
@@ -798,7 +822,8 @@ function describeActivity(a) {
   const d = a.details || {};
   const t = a.task || '';
   const name = (f) => (f.startsWith('custom_fields.') ? fieldLabel(f.slice('custom_fields.'.length)) : f.replace('_', ' '));
-  const change = (c) => Object.entries(c || {}).map(([f, [o, n]]) => `${name(f)}: ${Array.isArray(o) ? o.join(', ') || 'none' : o ?? 'none'} \u2192 ${Array.isArray(n) ? n.join(', ') || 'none' : n ?? 'none'}`).join('; ');
+  const show = (v) => (Array.isArray(v) ? v.join(', ') || 'none' : v === true ? 'Yes' : v === false ? 'No' : v ?? 'none');
+  const change = (c) => Object.entries(c || {}).map(([f, [o, n]]) => `${name(f)}: ${show(o)} \u2192 ${show(n)}`).join('; ');
   switch (a.action) {
     case 'task.created': return `created ${t} \u201c${d.title}\u201d`;
     case 'task.updated': return `updated ${t} (${change(d.changes)})`;
@@ -817,7 +842,8 @@ function describeActivity(a) {
     case 'project.created': return `created the project`;
     case 'project.updated': return `updated the project (${change(d.changes)})`;
     case 'project_field.created': return `defined the ${FIELD_TYPE_LABEL[d.type] || ''} project field \u201c${d.label}\u201d`;
-    case 'project_field.updated': return `changed the project field \u201c${fieldLabel(d.key)}\u201d (${change(d.changes)})`;
+    case 'project_field.updated': return `changed the project field \u201c${fieldLabel(d.key)}\u201d (${change(d.changes)}${d.renamed_options ? '; renamed ' + Object.entries(d.renamed_options).map(([a, b]) => `${a} \u2192 ${b}`).join(', ') : ''})`;
+    case 'project_field.reordered': return `reordered the project fields (${d.order.map(fieldLabel).join(', ')})`;
     case 'project_field.deleted': return `deleted the project field \u201c${d.label}\u201d (removed ${plural(d.values_removed, 'value')})`;
     case 'project.member_added': return `added ${d.user} to the project`;
     case 'project.member_removed': return `removed ${d.user} from the project`;
@@ -1122,16 +1148,101 @@ async function fieldsView(view, alive) {
   clear(view);
   const full = data.items.length >= state.meta.project_field_limits.max_fields;
   view.append(h('div', { class: 'page-head' }, h('div', { class: 'titles' }, h('h1', { text: 'Project fields' }),
-    h('p', { class: 'muted', text: 'Extra details every project can carry, such as a client, a budget or a wiki link. Managers fill them in on the project\u2019s Settings tab.' })),
+    h('p', { class: 'muted', text: 'Extra details every project can carry, such as a client, a budget, a stage or a kick-off date. Managers fill them in on the project\u2019s Settings tab, in the order shown here.' })),
     h('button', { class: 'btn primary', disabled: full, title: full ? `At most ${state.meta.project_field_limits.max_fields} fields` : null, onclick: () => openFieldDialog(null) }, '+ New field')),
     data.items.length
-      ? h('div', { class: 'card flush' }, h('table', { class: 'table' }, h('thead', {}, h('tr', {}, ['Field', 'Key', 'Type', 'Rules', 'Required', ''].map((x) => h('th', { text: x })))),
-        h('tbody', {}, data.items.map((f) => h('tr', {},
-          h('td', {}, h('strong', { text: f.label }), f.description ? h('div', { class: 'small muted', text: f.description }) : null),
-          h('td', {}, h('code', { text: f.key })), h('td', {}, h('span', { class: 'chip', text: FIELD_TYPE_LABEL[f.type] })), h('td', { class: 'small', text: fieldRules(f) }),
-          h('td', {}, f.required ? badge('active', 'Required') : h('span', { class: 'muted', text: '\u2014' })),
-          h('td', { class: 'right nowrap' }, h('button', { class: 'btn small', onclick: () => openFieldDialog(f) }, 'Edit'), ' ', h('button', { class: 'btn small danger', onclick: () => deleteFieldDialog(f) }, 'Delete')))))))
-      : h('div', { class: 'card empty' }, h('h2', { text: 'No project fields yet' }), h('p', { text: 'Add a text, number or URL field and it appears on every project.' })));
+      ? h('div', { class: 'card flush' }, fieldsTable(data.items), data.items.length > 1 ? h('p', { class: 'small muted cf-order-hint', text: 'Drag a row by its grip, or use the arrows, to change the order. It applies everywhere at once.' }) : null)
+      : h('div', { class: 'card empty' }, h('h2', { text: 'No project fields yet' }), h('p', { text: 'Add a text, number, URL, dropdown, date or yes/no field and it appears on every project.' })));
+}
+
+// The field list with drag-and-drop ordering. Arrow buttons do the same for keyboards, touch screens and screen readers.
+// The new order is shown at once and saved in the background; if the server refuses it (for example because another
+// admin added a field meanwhile) the real list is loaded again.
+function fieldsTable(items) {
+  const byKey = new Map(items.map((f) => [f.key, f]));
+  const order = items.map((f) => f.key);
+  const body = h('tbody');
+  const many = items.length > 1;
+  let dragKey = null;
+  const clearMarks = () => { for (const tr of body.children) tr.classList.remove('dragging', 'drop-before', 'drop-after'); };
+  const dropAfter = (e, tr) => { const box = tr.getBoundingClientRect(); return e.clientY > box.top + box.height / 2; };
+
+  async function commit(next, focusKey, focusDir) {
+    if (next.join() === order.join()) return;
+    order.splice(0, order.length, ...next);
+    draw(focusKey, focusDir);
+    try {
+      state.fields = (await api('/project-fields/reorder', { method: 'POST', body: { keys: next } })).items;
+      state.projectCache = {};
+      toast('Order saved', 'ok');
+    } catch (e) {
+      toast(e.message, 'error');
+      route();
+    }
+  }
+  function move(key, by) {
+    const next = order.slice();
+    const i = next.indexOf(key);
+    const j = i + by;
+    if (j < 0 || j >= next.length) return;
+    next.splice(i, 1);
+    next.splice(j, 0, key);
+    commit(next, key, by < 0 ? 'up' : 'down');
+  }
+  function rowFor(f, i) {
+    const tr = h('tr', { class: 'cf-row', draggable: many ? 'true' : null, dataset: { key: f.key } },
+      h('td', { class: 'drag-cell' }, many ? h('span', { class: 'drag-handle', 'aria-hidden': 'true', title: 'Drag to reorder' }, '\u22ee\u22ee') : null),
+      h('td', {}, h('strong', { text: f.label }), f.description ? h('div', { class: 'small muted', text: f.description }) : null),
+      h('td', {}, h('code', { text: f.key })),
+      h('td', {}, h('span', { class: 'chip', text: FIELD_TYPE_LABEL[f.type] })),
+      h('td', { class: 'small' }, fieldRulesNode(f)),
+      h('td', {}, f.required ? badge('active', 'Required') : h('span', { class: 'muted', text: '\u2014' })),
+      h('td', { class: 'right nowrap' },
+        many ? h('button', { class: 'btn small ghost mv-up', 'aria-label': `Move ${f.label} up`, title: 'Move up', disabled: i === 0, onclick: () => move(f.key, -1) }, '\u25b2') : null,
+        many ? h('button', { class: 'btn small ghost mv-down', 'aria-label': `Move ${f.label} down`, title: 'Move down', disabled: i === order.length - 1, onclick: () => move(f.key, 1) }, '\u25bc') : null,
+        ' ', h('button', { class: 'btn small', onclick: () => openFieldDialog(byKey.get(f.key)) }, 'Edit'), ' ', h('button', { class: 'btn small danger', onclick: () => deleteFieldDialog(byKey.get(f.key)) }, 'Delete')));
+    if (many) {
+      tr.addEventListener('dragstart', (e) => {
+        dragKey = f.key;
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', f.key); // Firefox refuses to start a drag without data
+        tr.classList.add('dragging');
+      });
+      tr.addEventListener('dragover', (e) => {
+        if (dragKey === null || dragKey === f.key) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        const after = dropAfter(e, tr);
+        for (const other of body.children) if (other !== tr) other.classList.remove('drop-before', 'drop-after');
+        tr.classList.toggle('drop-after', after);
+        tr.classList.toggle('drop-before', !after);
+      });
+      tr.addEventListener('drop', (e) => {
+        if (dragKey === null || dragKey === f.key) return;
+        e.preventDefault();
+        const next = order.filter((k) => k !== dragKey);
+        next.splice(next.indexOf(f.key) + (dropAfter(e, tr) ? 1 : 0), 0, dragKey);
+        const moved = dragKey;
+        dragKey = null;
+        clearMarks();
+        commit(next, moved, null);
+      });
+      tr.addEventListener('dragend', () => { dragKey = null; clearMarks(); });
+    }
+    return tr;
+  }
+  function draw(focusKey, focusDir) {
+    clear(body);
+    order.forEach((key, i) => body.append(rowFor(byKey.get(key), i)));
+    if (focusKey) { // keep the keyboard where it was: on the same arrow of the row that moved (or the other one at the ends)
+      const row = body.querySelector(`tr[data-key="${focusKey}"]`);
+      const wanted = row && row.querySelector(focusDir === 'down' ? '.mv-down' : '.mv-up');
+      const target = wanted && !wanted.disabled ? wanted : row && row.querySelector('.mv-up:not(:disabled), .mv-down:not(:disabled)');
+      if (target && focusDir) target.focus();
+    }
+  }
+  draw();
+  return h('table', { class: 'table cf-table' }, h('thead', {}, h('tr', {}, ['', 'Field', 'Key', 'Type', 'Rules', 'Required', ''].map((x) => h('th', { text: x })))), body);
 }
 async function fieldsChanged(message) {
   state.fields = (await api('/project-fields')).items;
@@ -1140,6 +1251,54 @@ async function fieldsChanged(message) {
   route();
 }
 const slugify = (text) => text.toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '_').replace(/^[^a-z]+/, '').replace(/_+$/, '').slice(0, 40);
+
+// The list of choices of a dropdown: a colour, a name and up/down/remove for each. An option that already exists
+// remembers its old name (``was``), so renaming it moves every project that holds it instead of orphaning them.
+function optionsEditor(initial, onChange) {
+  const limits = state.meta.project_field_limits;
+  const rows = [];
+  const list = h('div', { class: 'opt-list' });
+  const add = h('button', { class: 'btn small', type: 'button', onclick: () => { addRow({ label: '', color: nextColor() }); draw(); changed(); rows[rows.length - 1].input.focus(); } }, '+ Add option');
+  const nextColor = () => limits.option_colors[(rows.length % (limits.option_colors.length - 1)) + 1]; // skip gray, cycle the rest
+  const changed = () => { add.disabled = rows.length >= limits.max_options; if (onChange) onChange(); };
+  function addRow(o) {
+    const input = h('input', { type: 'text', maxlength: limits.max_option_length, required: true, value: o.label, placeholder: 'e.g. Planned', autocomplete: 'off' });
+    const color = h('select', { class: 'opt-color cf-' + o.color, value: o.color }, limits.option_colors.map((c) => h('option', { value: c }, COLOR_LABEL[c])));
+    const row = { was: o.was || null, input, color };
+    color.addEventListener('change', () => { color.className = 'opt-color cf-' + color.value; });
+    input.addEventListener('input', () => input.setCustomValidity(''));
+    rows.push(row);
+  }
+  function draw() {
+    clear(list);
+    rows.forEach((row, i) => {
+      row.input.setAttribute('aria-label', `Choice ${i + 1} name`);
+      row.color.setAttribute('aria-label', `Choice ${i + 1} colour`);
+      list.append(h('div', { class: 'opt-row' }, row.color, row.input,
+        h('button', { class: 'btn small ghost', type: 'button', 'aria-label': `Move choice ${i + 1} up`, disabled: i === 0, onclick: () => { rows.splice(i - 1, 0, rows.splice(i, 1)[0]); draw(); changed(); } }, '\u25b2'),
+        h('button', { class: 'btn small ghost', type: 'button', 'aria-label': `Move choice ${i + 1} down`, disabled: i === rows.length - 1, onclick: () => { rows.splice(i + 1, 0, rows.splice(i, 1)[0]); draw(); changed(); } }, '\u25bc'),
+        h('button', { class: 'btn small ghost', type: 'button', 'aria-label': `Remove choice ${i + 1}`, disabled: rows.length <= 1, onclick: () => { rows.splice(i, 1); draw(); changed(); } }, '\u2715')));
+    });
+  }
+  initial.forEach((o) => addRow({ label: o.label, color: o.color, was: o.label }));
+  draw();
+  add.disabled = rows.length >= limits.max_options; // the caller draws its own preview once it is ready
+  return {
+    node: h('div', { class: 'stack' }, h('div', { class: 'cf-heading', text: 'Choices' }), list, h('div', { class: 'row' }, add, h('span', { class: 'small muted', text: `Up to ${limits.max_options}. People pick one.` }))),
+    items: () => rows.map((r) => ({ label: r.input.value.trim(), color: r.color.value, was: r.was })),
+    // The server refuses a repeated name too; saying so here points at the offending row.
+    valid() {
+      const seen = new Map();
+      for (const r of rows) {
+        const key = r.input.value.trim().toLowerCase();
+        r.input.setCustomValidity('');
+        if (key && seen.has(key)) { r.input.setCustomValidity('Two choices cannot have the same name'); return r.input.reportValidity(); }
+        seen.set(key, true);
+      }
+      return rows.every((r) => r.input.reportValidity());
+    },
+  };
+}
 
 function openFieldDialog(def) {
   const editing = !!def;
@@ -1155,6 +1314,27 @@ function openFieldDialog(def) {
     min_value: h('input', { type: 'number', step: 'any', value: editing && def.min_value !== null ? def.min_value : '' }),
     max_value: h('input', { type: 'number', step: 'any', value: editing && def.max_value !== null ? def.max_value : '' }),
   };
+  // The live preview is a real, working copy of the control people will meet on a project.
+  const preview = h('div', { class: 'cf-preview', role: 'group', 'aria-label': 'Preview' });
+  const choices = optionsEditor(editing && def.type === 'select' ? def.options : [{ label: '', color: 'blue' }, { label: '', color: 'green' }], () => renderPreview());
+  const currentDef = () => {
+    const type = f.type.value;
+    return {
+      type, label: f.label.value.trim() || 'Untitled field', description: f.description.value.trim(), required: type !== 'checkbox' && f.required.checked,
+      max_length: Number(f.max_length.value) || limits.default_max_length, decimals: Number(f.decimals.value),
+      min_value: f.min_value.value === '' ? null : Number(f.min_value.value), max_value: f.max_value.value === '' ? null : Number(f.max_value.value),
+      options: choices.items().filter((o) => o.label).map((o) => ({ label: o.label, color: o.color })),
+    };
+  };
+  function renderPreview() {
+    const d = currentDef();
+    clear(preview);
+    // Not a <label>: a second control carrying the same name and hint would confuse screen readers and duplicate the real inputs above.
+    const control = fieldControl(d, null, false);
+    control.setAttribute('aria-label', 'Preview of ' + d.label);
+    preview.append(h('div', { class: 'cf-heading', text: 'Preview' }),
+      h('div', { class: 'field' }, h('span', { class: 'field-name', text: d.label + (d.required ? ' *' : '') }), control, h('span', { class: 'small muted', text: d.description || fieldRules(d) })));
+  }
   let keyEdited = false;
   f.key.addEventListener('input', () => { keyEdited = true; });
   f.label.addEventListener('input', () => { if (!editing && !keyEdited) f.key.value = slugify(f.label.value); });
@@ -1162,18 +1342,28 @@ function openFieldDialog(def) {
     text: h('div', { class: 'form-grid' }, field('Maximum length', f.max_length, `1\u2013${limits.max_text_length} characters`)),
     number: h('div', { class: 'form-grid' }, field('Decimal places', f.decimals), field('Minimum (optional)', f.min_value), field('Maximum (optional)', f.max_value)),
     url: h('p', { class: 'small muted', text: 'Only http:// and https:// addresses are accepted. They open in a new tab.' }),
+    select: choices.node,
+    date: h('p', { class: 'small muted', text: `A calendar date between ${limits.min_year} and ${limits.max_year}, picked from the browser\u2019s date picker.` }),
+    checkbox: h('p', { class: 'small muted', text: 'A tick box. A project can also have no answer yet, which is different from an explicit \u201cno\u201d, so a yes/no field cannot be required.' }),
   };
-  const sync = () => { for (const [type, panel] of Object.entries(panels)) panel.classList.toggle('hidden', type !== f.type.value); };
+  const requiredRow = h('label', { class: 'row small' }, f.required, 'Required when creating a project (existing projects are not affected)');
+  const sync = () => {
+    for (const [type, panel] of Object.entries(panels)) panel.classList.toggle('hidden', type !== f.type.value);
+    requiredRow.classList.toggle('hidden', f.type.value === 'checkbox');
+    renderPreview();
+  };
   f.type.addEventListener('change', sync);
-  sync();
 
   const save = h('button', { class: 'btn primary', onclick: () => guarded(save, async () => {
     const type = f.type.value;
     const check = [f.label, f.key, ...(type === 'text' ? [f.max_length] : []), ...(type === 'number' ? [f.min_value, f.max_value] : [])];
     if (!check.every((el) => el.disabled || el.reportValidity())) return;
-    const body = { label: f.label.value.trim(), description: f.description.value.trim(), required: f.required.checked };
+    if (type === 'select' && !choices.valid()) return;
+    const body = { label: f.label.value.trim(), description: f.description.value.trim() };
+    if (type !== 'checkbox') body.required = f.required.checked;
     if (!editing) Object.assign(body, { key: f.key.value, type });
     if (type === 'text') body.max_length = Number(f.max_length.value);
+    if (type === 'select') body.options = choices.items().map((o) => (editing && o.was ? o : { label: o.label, color: o.color }));
     if (type === 'number') {
       Object.assign(body, { decimals: Number(f.decimals.value), min_value: f.min_value.value === '' ? null : Number(f.min_value.value), max_value: f.max_value.value === '' ? null : Number(f.max_value.value) });
       if (body.min_value !== null && body.max_value !== null && body.min_value > body.max_value) { toast('The minimum cannot be greater than the maximum', 'error'); return; }
@@ -1182,10 +1372,15 @@ function openFieldDialog(def) {
     m.close();
     await fieldsChanged(editing ? 'Field saved' : 'Field created');
   }) }, editing ? 'Save changes' : 'Create field');
-  const m = openModal({ title: editing ? `Edit \u201c${def.label}\u201d` : 'New project field', content: h('div', { class: 'stack' },
+  const content = h('div', { class: 'stack' },
     h('div', { class: 'form-grid' }, field('Label', f.label), field('Key', f.key, editing ? 'Cannot be changed' : 'Used by the API; letters, digits, underscores'), field('Type', f.type, editing ? 'Cannot be changed' : null)),
-    panels.text, panels.number, panels.url, field('Description (optional)', f.description),
-    h('label', { class: 'row small' }, f.required, 'Required when creating a project (existing projects are not affected)')), footer: [h('button', { class: 'btn', onclick: () => m.close() }, 'Cancel'), save] });
+    panels.text, panels.number, panels.url, panels.select, panels.date, panels.checkbox, field('Description (optional)', f.description),
+    requiredRow, preview);
+  const refresh = (e) => { if (!preview.contains(e.target)) renderPreview(); }; // typing in the preview must not rebuild it
+  content.addEventListener('input', refresh);
+  content.addEventListener('change', refresh);
+  const m = openModal({ title: editing ? `Edit \u201c${def.label}\u201d` : 'New project field', content, footer: [h('button', { class: 'btn', onclick: () => m.close() }, 'Cancel'), save] });
+  sync();
 }
 function deleteFieldDialog(def) {
   const input = h('input', { type: 'text', placeholder: def.key, 'aria-label': 'Type the field key to confirm', autocomplete: 'off' });
