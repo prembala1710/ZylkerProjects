@@ -22,6 +22,8 @@ standard library alone - **no packages to install, no build step** - and stores 
 - **Roles and an audit trail** - viewer / member / manager / admin, per-project membership, and a field-level history of every change.
 - **Zoho Cliq notifications** (optional) - assignments, completions, blockers, @mentions and a scheduled overdue digest.
 - **CSV import / export** - bring in a Jira-style export (with a dry run) or take your data out.
+- **An API reference that cannot go stale** - an in-app page (*API reference* in the sidebar) with search, filters, a request builder
+  that sends real calls as you, ready-made curl and JavaScript snippets and an OpenAPI download (see [API reference](#api-reference)).
 
 ## Quick start
 
@@ -63,6 +65,25 @@ All settings are environment variables; nothing is read from the repository.
 | `ZYLKER_PUBLIC_URL` | *(empty)* | Public base URL (`https://pm.example.com`); makes task keys in Cliq messages clickable |
 | `ZYLKER_CLIQ_ENDPOINT` | *(empty = notifications off)* | A Cliq **incoming webhook URL**. It contains a key - treat it as a secret. Must be `https` (plain `http` only for localhost) |
 | `ZYLKER_CLIQ_BOT_UNIQUE_NAME` | *(empty)* | Post as this bot (appended as `bot_unique_name`, the same convention as the repository's GitHub Informer workflow) |
+
+## API reference
+
+Open **API reference** in the sidebar (any role; `#/api`). It is generated, not hand-maintained:
+
+- **What exists** (every endpoint, its method, path and minimum role) is read from the server's own route table, so it cannot drift from
+  the code. **What it does** comes from the tables and sections of `docs/API.md`, which a test already forces to cover every route.
+- **Find things**: search by path, word or description; filter by method; tick *Only what I can call* to hide what your role would be
+  refused. `/` jumps to the search box; the arrow keys move through the list. The selected endpoint is in the address, so it can be shared.
+- **Try it**: fill in path and query parameters (marked `*` when required), edit the request body (pre-filled from the documented
+  fields), and send. Requests go out with *your own session*, so they do exactly what you could do anyway; anything other than a `GET`
+  asks for confirmation first, and invalid JSON is caught in the browser. The status, timing, size and body are shown as received
+  (as text, never as markup; very long bodies are cut at 100,000 characters).
+- **Snippets**: the same request as `curl` or JavaScript. They use `$ZYLKER_TOKEN`; your real token is never written into a snippet or onto the page.
+- **Machine-readable**: `GET /api/docs` is the catalogue (JSON) and `GET /api/openapi.json` an OpenAPI 3.0.3 document for Postman,
+  Insomnia or Swagger UI (also the *Download OpenAPI* button). Both need a token, like everything except `/api/health`.
+
+`docs/API.md` is read from the repository checkout. If the application is installed without it the page still lists every endpoint,
+just without descriptions, and says so.
 
 ## Roles
 

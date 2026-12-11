@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from . import __version__
-from .app import Raw, route
+from .app import ROUTES, Raw, route
 from .domain import (
     CLOSED_STATUSES,
     MAX_TASK_DEPTH,
@@ -18,7 +18,7 @@ from .domain import (
     TRANSITIONS,
 )
 from .errors import NotFound, ValidationError
-from .services import activity, collab, csvio, deps, milestones, projects, reports, taskrefs, tasks, users
+from .services import activity, apidocs, collab, csvio, deps, milestones, projects, reports, taskrefs, tasks, users
 from .util import truthy
 
 
@@ -72,6 +72,16 @@ def meta(ctx, req):
 @route("GET", "/api/me")
 def me(ctx, req):
     return users.public(ctx.user)
+
+
+@route("GET", "/api/docs")
+def api_docs(ctx, req):
+    return apidocs.catalogue(ROUTES, __version__)
+
+
+@route("GET", "/api/openapi.json")
+def api_openapi(ctx, req):
+    return apidocs.openapi(apidocs.catalogue(ROUTES, __version__), ctx.config.public_url)
 
 
 # ---------------------------------------------------------------------------- users
