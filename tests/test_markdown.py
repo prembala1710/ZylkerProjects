@@ -398,6 +398,76 @@ class ServedTests(ApiTestCase):
         self.assertLess(len(r.body), 200_000)
 
 
+class TemplateTests(ApiTestCase):
+    def items(self, user="vera"):
+        return self.ok(self.client(user).get("/api/markdown/templates"))["items"]
+
+    def test_needs_a_token_and_every_role_may_read_them(self):
+        self.assertEqual(self.client().get("/api/markdown/templates").status, 401)
+        for user in ("vera", "bob", "alice", "admin"):
+            self.assertEqual(self.client(user).get("/api/markdown/templates").status, 200, user)
+
+    def test_shape_order_and_uniqueness(self):
+        items = self.items()
+        self.assertEqual([t["id"] for t in items], ["bug-report", "user-story", "definition-of-done", "meeting-notes", "decision-record", "risk-register"])
+        self.assertEqual(len({t["title"].lower() for t in items}), len(items))
+        for t in items:
+            self.assertEqual(sorted(t), ["body", "description", "id", "title"])
+            self.assertRegex(t["id"], r"^[a-z0-9-]+$")
+            self.assertTrue(t["title"] and 0 < len(t["description"]) <= 80, t["id"])
+            self.assertTrue(t["body"].endswith("\n"), t["id"])
+            self.assertLess(len(t["body"]), 3000, t["id"])
+
+    def test_every_template_renders_cleanly_and_has_blanks_to_fill_in(self):
+        for t in self.items():
+            self.assertGreaterEqual(t["body"].count(md.PLACEHOLDER), 1, t["id"] + " has no blank to fill in")
+            self.assertNotRegex(t["body"], r"[{}]", t["id"] + " has an unfilled {placeholder}")
+            tree = self.ok(self.client("vera").post("/api/markdown/render", {"texts": [t["body"]]}))["items"][0]["blocks"]
+            self.assertTrue(tree, t["id"])
+            nodes = [n["t"] for n in walk_inlines(tree)]
+            self.assertNotIn("ref", nodes, t["id"] + " links a real task")  # a template must never point at somebody's task
+            self.assertNotIn("mention", nodes, t["id"] + " mentions a real person")
+            self.assertNotIn("a", nodes, t["id"])
+
+    def test_the_blank_is_the_single_character_the_editor_looks_for(self):
+        self.assertEqual(md.PLACEHOLDER, "\u2026")
+        self.assertEqual(md.PLACEHOLDER, "\N{HORIZONTAL ELLIPSIS}")
+        for t in md.TEMPLATES:
+            self.assertNotIn("...", t["body"], t["id"])  # three dots would not be found by the Tab key
+
+    def test_the_date_is_todays_date_in_the_organisation(self):
+        notes = next(t for t in self.items() if t["id"] == "meeting-notes")
+        self.assertIn("**Date:** 2026-10-16", notes["body"])  # the fixed clock of these tests
+        self.assertEqual([t["id"] for t in md.TEMPLATES if "{today}" in t["body"]], ["meeting-notes"])
+        from datetime import date
+
+        self.assertIn("2031-01-02", next(t for t in md.templates(date(2031, 1, 2)) if t["id"] == "meeting-notes")["body"])
+        self.assertIn("{today}", next(t for t in md.TEMPLATES if t["id"] == "meeting-notes")["body"])  # the constants themselves are never changed
+
+    def test_the_structure_of_each_template(self):
+        by_id = {t["id"]: md.render_one(t["body"]) for t in self.items()}
+        headings = lambda tree: [b for b in tree if b["t"] == "h"]  # noqa: E731
+        self.assertEqual(len(headings(by_id["bug-report"])), 5)
+        self.assertIn("ol", [b["t"] for b in by_id["bug-report"]])
+        story = by_id["user-story"]
+        self.assertEqual(story[0]["t"], "p")
+        self.assertEqual([n["t"] for n in story[0]["c"] if n["t"] == "b"], ["b", "b", "b"])
+        done = next(b for b in by_id["definition-of-done"] if b["t"] == "ul")
+        self.assertTrue(all(i["task"] is False for i in done["items"]))  # a checklist to tick, nothing pre-ticked
+        decision = next(b for b in by_id["decision-record"] if b["t"] == "table")
+        self.assertEqual((len(decision["head"]), len(decision["rows"])), (3, 2))
+        risk = by_id["risk-register"][0]
+        self.assertEqual((risk["t"], len(risk["head"]), len(risk["rows"])), ("table", 5, 1))
+
+    def test_a_template_fits_in_a_description_and_a_comment(self):
+        self.make_project("WEB", members=("bob",))
+        for t in self.items():
+            task = self.ok(self.client("alice").post("/api/projects/WEB/tasks", {"title": "T " + t["id"], "description": t["body"]}), 201)
+            self.assertEqual(task["description"], t["body"].strip())
+            self.ok(self.client("alice").post("/api/tasks/%s/comments" % task["key"], {"body": t["body"]}), 201)
+
+
+
 def kinds(nodes):  # noqa: F811 - the module-level helper again, for the served tests above
     return [n["t"] for n in nodes]
 

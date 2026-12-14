@@ -371,3 +371,67 @@ def render(conn, texts):
     """``[{"blocks": [...]}, ...]`` for each text, with task references and mentions looked up in one pass."""
     trees = _resolve(conn, [render_one(t) for t in texts])
     return [{"blocks": tree} for tree in trees]
+
+
+# ------------------------------------------------------------------------------ templates
+
+PLACEHOLDER = "\u2026"  # the "..." character: the editor selects the first one after inserting a template, and Tab moves to the next
+
+# Starting points for the editor's "/" menu. ``{today}`` becomes the organisation's date. They are ordinary Markdown, so they render
+# like anything else, and a test checks that each one does.
+TEMPLATES = (
+    {
+        "id": "bug-report",
+        "title": "Bug report",
+        "description": "Summary, steps to reproduce, expected and actual",
+        "body": (
+            "## Summary\n\u2026\n\n## Steps to reproduce\n1. \u2026\n2. \u2026\n3. \u2026\n\n## Expected\n\u2026\n\n## Actual\n\u2026\n\n"
+            "## Environment\n- Browser or device: \u2026\n- Version: \u2026\n"
+        ),
+    },
+    {
+        "id": "user-story",
+        "title": "User story",
+        "description": "As a ... I want ... so that ..., with acceptance criteria",
+        "body": "As a **\u2026**, I want **\u2026** so that **\u2026**.\n\n## Acceptance criteria\n- [ ] \u2026\n- [ ] \u2026\n- [ ] \u2026\n\n## Out of scope\n- \u2026\n",
+    },
+    {
+        "id": "definition-of-done",
+        "title": "Definition of done",
+        "description": "A checklist to tick before closing the task",
+        "body": (
+            "## Definition of done\n- [ ] Code reviewed\n- [ ] Tests added or updated\n- [ ] Documentation updated\n- [ ] Checked on staging\n"
+            "- [ ] Accepted by \u2026\n"
+        ),
+    },
+    {
+        "id": "meeting-notes",
+        "title": "Meeting notes",
+        "description": "Date, attendees, agenda, decisions and actions",
+        "body": (
+            "**Date:** {today}\n**Attendees:** @\u2026\n\n## Agenda\n1. \u2026\n\n## Decisions\n- \u2026\n\n## Actions\n"
+            "- [ ] @\u2026 to \u2026, by \u2026\n"
+        ),
+    },
+    {
+        "id": "decision-record",
+        "title": "Decision record",
+        "description": "The decision, why, and the options considered",
+        "body": (
+            "## Decision\n\u2026\n\n## Context\n\u2026\n\n## Options considered\n| Option | Pros | Cons |\n|---|---|---|\n| \u2026 | \u2026 | \u2026 |\n"
+            "| \u2026 | \u2026 | \u2026 |\n\n## Consequences\n- \u2026\n"
+        ),
+    },
+    {
+        "id": "risk-register",
+        "title": "Risk register",
+        "description": "A table of risks with impact, likelihood and mitigation",
+        "body": "| Risk | Impact | Likelihood | Mitigation | Owner |\n|---|---|---|---|---|\n| \u2026 | \u2026 | \u2026 | \u2026 | @\u2026 |\n",
+    },
+)
+
+
+def templates(today):
+    """The templates with ``{today}`` filled in (``today`` is the organisation's current date)."""
+    return [{**t, "body": t["body"].replace("{today}", today.isoformat())} for t in TEMPLATES]
+

@@ -76,6 +76,20 @@ messages see plain text; the browser asks the server to draw it (`POST /api/mark
   inserts links and code blocks; `Ctrl/Cmd+B`, `I`, `E` and `K` do the same from the keyboard and the browser's own undo still works.
   Enter at the end of a list item starts the next one (and Enter on an empty item ends the list). `Ctrl/Cmd+Enter` saves or posts.
   Type `@` to pick a person from a list. **Preview** shows exactly what will be saved; **Markdown help** lists the syntax.
+- **Type `/` for a menu.** After a space (or at the start of a line) `/` lists headings, bulleted / numbered lists, a checklist, a quote, a
+  code block, a table, a divider, today's date, "Mention a person", "Link a task" and the templates below; keep typing to filter
+  (`/check`, `/table`), arrows and Enter to pick, `Esc` to dismiss. A list or quote command turns the line you are on into one
+  (`buy milk /check` becomes `- [ ] buy milk`); a block command (table, code, divider) lands on a line of its own. A slash inside a
+  URL, a path or `and/or` never opens it.
+- **Type `#` to link a task.** `#push` searches tasks by title (or `#APP-2` by key); Enter inserts the key, which then renders as a chip.
+  A `#` in the middle of a line with nothing after it lists the project's most recently touched tasks; at the start of a line `# ` is
+  still a heading.
+- **Templates.** `/bug`, `/story`, `/done`, `/meeting`, `/decision` and `/risk` insert a bug report, user story, definition of done,
+  meeting notes (dated today in the organisation's time zone), decision record or risk register (`GET /api/markdown/templates`). Each
+  blank is a `\u2026`: the first is selected for you, **Tab** / **Shift+Tab** jump between blanks, and **Esc** (or filling the last one)
+  ends it, so Tab is an ordinary Tab again.
+- **Smart paste.** Paste a web address while some text is selected and it becomes a link (`[text](url)`); paste cells copied from a
+  spreadsheet and they become a Markdown table. Both can be undone with `Ctrl/Cmd+Z`.
 - **What it understands.** Paragraphs (one newline is a line break, as in a chat), headings, `**bold**`, `*italic*`, `~~strike~~`,
   `` `code` ``, fenced code blocks (with a Copy button), links and bare URLs, quotes, bullet / numbered / task lists (nested), tables with
   alignment, rules and backslash escapes.

@@ -238,5 +238,16 @@ svg.chart { width: 100%; height: auto; display: block; } svg.chart text { fill: 
 .md-preview { padding: 10px 12px; min-height: 80px; }
 .md-guide { padding: 4px 8px 8px; border-bottom: 1px solid var(--border); max-height: 220px; overflow: auto; }
 .md-editor > .row { padding: 4px 10px 6px; }
-.md-suggest { position: absolute; left: 8px; right: 8px; bottom: 8px; z-index: 5; max-width: 320px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 8px 24px rgba(16, 24, 40, .18); overflow: hidden; }
+.md-suggest { position: absolute; left: 8px; right: 8px; top: 8px; z-index: 5; max-width: 320px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 8px 24px rgba(16, 24, 40, .18); overflow: hidden; }
 .md-suggest-item { display: flex; align-items: center; gap: 8px; padding: 6px 10px; cursor: pointer; } .md-suggest-item.active, .md-suggest-item:hover { background: var(--primary-soft); }
+
+/* ---------- markdown editor: commands, task picker, templates ---------- */
+.md-suggest { max-width: 380px; max-height: 280px; overflow-y: auto; }
+.md-glyph { flex: none; display: inline-grid; place-items: center; width: 28px; height: 28px; border-radius: 7px; background: var(--gray-soft); color: var(--muted); font: 700 12px var(--font); }
+.md-suggest-item.active .md-glyph { background: var(--surface); color: var(--primary); }
+.md-cmd { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; } .md-cmd .small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.md-suggest-title { min-width: 0; flex: 1; }
+.md-suggest-item .badge { flex: none; }
+.md-tpl-hint { margin-left: 10px; padding: 0 8px; border-radius: 999px; background: var(--primary-soft); color: var(--primary); font-weight: 600; }
+
+.md-suggest.up { top: auto; bottom: 8px; }
