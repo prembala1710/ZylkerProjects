@@ -22,6 +22,9 @@ standard library alone - **no packages to install, no build step** - and stores 
 - **Roles and an audit trail** - viewer / member / manager / admin, per-project membership, and a field-level history of every change.
 - **Zoho Cliq notifications** (optional) - assignments, completions, blockers, @mentions and a scheduled overdue digest.
 - **CSV import / export** - bring in a Jira-style export (with a dry run) or take your data out.
+- **Markdown with live references** - task descriptions and comments are Markdown, with an editor (toolbar, shortcuts, `@mention`
+  suggestions, preview), task keys that become chips showing the task's real title and status, and checklists you can tick in place
+  (see [Markdown](#markdown)).
 
 ## Quick start
 
@@ -63,6 +66,31 @@ All settings are environment variables; nothing is read from the repository.
 | `ZYLKER_PUBLIC_URL` | *(empty)* | Public base URL (`https://pm.example.com`); makes task keys in Cliq messages clickable |
 | `ZYLKER_CLIQ_ENDPOINT` | *(empty = notifications off)* | A Cliq **incoming webhook URL**. It contains a key - treat it as a secret. Must be `https` (plain `http` only for localhost) |
 | `ZYLKER_CLIQ_BOT_UNIQUE_NAME` | *(empty)* | Post as this bot (appended as `bot_unique_name`, the same convention as the repository's GitHub Informer workflow) |
+
+## Markdown
+
+Descriptions and comments are written in Markdown. What is stored is always the text you typed, so the API, the CSV export and Cliq
+messages see plain text; the browser asks the server to draw it (`POST /api/markdown/render`).
+
+- **Writing.** Press **Edit description** (or click in the comment box). The toolbar bolds, italicises, quotes, makes lists and checklists,
+  inserts links and code blocks; `Ctrl/Cmd+B`, `I`, `E` and `K` do the same from the keyboard and the browser's own undo still works.
+  Enter at the end of a list item starts the next one (and Enter on an empty item ends the list). `Ctrl/Cmd+Enter` saves or posts.
+  Type `@` to pick a person from a list. **Preview** shows exactly what will be saved; **Markdown help** lists the syntax.
+- **What it understands.** Paragraphs (one newline is a line break, as in a chat), headings, `**bold**`, `*italic*`, `~~strike~~`,
+  `` `code` ``, fenced code blocks (with a Copy button), links and bare URLs, quotes, bullet / numbered / task lists (nested), tables with
+  alignment, rules and backslash escapes.
+- **Live references.** `WEB-12` becomes a chip with that task's title and status colour, and clicking it opens the task; `@carol` becomes
+  a mention of Carol. Both are looked up when the text is drawn, so the chip follows a rename or a status change, and anything that does
+  not exist (`UTF-8`, a deleted task, a deactivated person) simply stays text.
+- **Checklists you can tick.** A `- [ ]` item is a real checkbox in the rendered text. Ticking it edits just that line of the source.
+  Whoever can edit the description can tick it (the author for a comment); it is refused, and the latest text shown, if someone changed
+  the text since you opened it. Note that this is a read-then-write: two people ticking within the same fraction of a second can still
+  race, as with any edit in this app.
+- **Safe by construction.** The server turns the text into a tree and the browser builds elements from it, never HTML. Raw HTML stays
+  text, only `http(s)` links are made, images are shown as links, and nesting, size and the number of references are capped (a
+  50,000-character text of hostile input renders in well under a second).
+- **Existing text.** Old descriptions are plain text, which is almost always valid Markdown. The one visible change: a `*` or `_` used for
+  something else may now be read as emphasis (write `\*` to keep it literal).
 
 ## Roles
 

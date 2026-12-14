@@ -116,9 +116,12 @@ class Request:
 
 
 class Route:
-    def __init__(self, method, pattern, handler, role, public, body_limit):
+    def __init__(self, method, pattern, handler, role, public, body_limit, write=None):
         self.method, self.pattern, self.handler = method, pattern, handler
         self.role, self.public, self.body_limit = role, public, body_limit
+        # Whether the request needs the database write lock. By default only reads (GET/HEAD) do without it; a POST that
+        # merely computes something (a preview) can say write=False and never queues behind real writers.
+        self.write = (method not in ("GET", "HEAD")) if write is None else write
         parts = re.split(r"(\{\w+\})", pattern)
         self.regex = re.compile(
             "^" + "".join("(?P<%s>[^/]+)" % p[1:-1] if p.startswith("{") else re.escape(p) for p in parts) + "$"
@@ -128,11 +131,11 @@ class Route:
 ROUTES: list[Route] = []
 
 
-def route(method, pattern, role="viewer", public=False, body_limit=None):
+def route(method, pattern, role="viewer", public=False, body_limit=None, write=None):
     """Register a handler ``fn(ctx, req, **path_params)`` with a minimum role."""
 
     def decorator(fn):
-        ROUTES.append(Route(method, pattern, fn, role, public, body_limit))
+        ROUTES.append(Route(method, pattern, fn, role, public, body_limit, write))
         return fn
 
     return decorator
@@ -223,7 +226,7 @@ class App:
                         "This action requires the %r role or higher (you are %r)" % (r.role, user["role"]),
                         code="insufficient_role",
                     )
-            with transaction(conn, write=req.method not in ("GET", "HEAD")):
+            with transaction(conn, write=r.write):
                 ctx = Context(conn, user, self.clock(), self.tz, self.config)
                 result = r.handler(ctx, req, **params)
             notify.dispatch(self.notifier, ctx.events, self.config.public_url)
