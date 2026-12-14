@@ -77,6 +77,11 @@ def me(ctx, req):
 # ------------------------------------------------------------------------- markdown
 
 
+@route("GET", "/api/markdown/templates")
+def markdown_templates(ctx, req):
+    return {"items": markdown.templates(ctx.today)}
+
+
 @route("POST", "/api/markdown/render", write=False)
 def markdown_render(ctx, req):
     data = req.json()

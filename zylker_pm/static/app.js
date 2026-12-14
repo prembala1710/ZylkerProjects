@@ -828,7 +828,7 @@ function openCreateTask(project, defaults = {}) {
     due_date: h('input', { type: 'date' }), start_date: h('input', { type: 'date' }), estimate_hours: h('input', { type: 'number', min: 0, step: '0.25', placeholder: 'hours' }),
     labels: h('input', { type: 'text', placeholder: 'comma separated, e.g. frontend, bug' }),
   };
-  const descEditor = mdEditor({ label: 'Description', rows: 5, maxLength: 20000, placeholder: 'Optional. Markdown works: **bold**, lists, `code`, task keys and @name' });
+  const descEditor = mdEditor({ label: 'Description', rows: 5, maxLength: 20000, project: project.key, placeholder: 'Optional. Markdown works: **bold**, lists, `code`, task keys and @name' });
   f.description = descEditor.textarea;
   const create = h('button', { class: 'btn primary', onclick: () => guarded(create, async () => {
     const body = { title: f.title.value, type: f.type.value, priority: f.priority.value, description: f.description.value, ...defaults };
@@ -951,10 +951,20 @@ function mdToggleLine(source, line, checked) {
 }
 
 // ---- the editor: Write / Preview, a toolbar, shortcuts, list continuation and @mention suggestions
-const MD_GUIDE = [['**bold**', 'Bold'], ['*italic*', 'Italic'], ['~~gone~~', 'Strike-through'], ['`code`', 'Inline code'], ['[text](https://\u2026)', 'Link'], ['- item', 'Bullet list'], ['1. item', 'Numbered list'],
+// Cells copied from a spreadsheet (tab-separated rows of equal width) as a Markdown table, or null if the text is not that.
+function mdTsvToTable(text) {
+  const rows = text.replace(/\r\n?/g, '\n').replace(/\n+$/, '').split('\n').map((l) => l.split('\t'));
+  if (rows.length < 2 || rows.length > 200 || rows[0].length < 2 || rows[0].length > 20 || !rows.every((r) => r.length === rows[0].length)) return null;
+  const cell = (c) => c.trim().replace(/^"(.*)"$/, '$1').replace(/\|/g, '\\|').replace(/\s+/g, ' ') || ' ';
+  const line = (r) => '| ' + r.map(cell).join(' | ') + ' |';
+  return [line(rows[0]), '|' + rows[0].map(() => '---|').join(''), ...rows.slice(1).map(line)].join('\n') + '\n';
+}
+let mdTemplatesPromise = null;
+const mdTemplates = () => (mdTemplatesPromise ||= api('/markdown/templates').then((r) => r.items).catch(() => { mdTemplatesPromise = null; return []; }));
+const MD_GUIDE = [['/', 'Menu of headings, lists, a table, templates\u2026'], ['#login', 'Search tasks and link one'], ['paste a web address over selected text', 'Makes it a link'], ['paste cells from a spreadsheet', 'Becomes a table'], ['**bold**', 'Bold'], ['*italic*', 'Italic'], ['~~gone~~', 'Strike-through'], ['`code`', 'Inline code'], ['[text](https://\u2026)', 'Link'], ['- item', 'Bullet list'], ['1. item', 'Numbered list'],
   ['- [ ] todo', 'Checklist (tick it later without editing)'], ['> quote', 'Quote'], ['## Heading', 'Heading'], ['```  \u2026  ```', 'Code block'], ['WEB-12', 'Link to a task (shows its title and status)'], ['@username', 'Mention a person']];
 let mdEditorSeq = 0;
-function mdEditor({ value = '', label, placeholder = '', rows = 6, maxLength = 20000, onInput, onSubmit, submitHint }) {
+function mdEditor({ value = '', label, placeholder = '', rows = 6, maxLength = 20000, onInput, onSubmit, submitHint, project = '' }) {
   const id = 'mde' + ++mdEditorSeq;
   const ta = h('textarea', { 'aria-label': label, placeholder, rows, maxlength: maxLength, value, spellcheck: 'true', role: 'combobox', 'aria-autocomplete': 'list', 'aria-expanded': 'false', 'aria-controls': id + '-list' });
   const suggest = h('div', { class: 'md-suggest hidden', role: 'listbox', id: id + '-list', 'aria-label': 'People to mention' });
@@ -1032,47 +1042,211 @@ function mdEditor({ value = '', label, placeholder = '', rows = 6, maxLength = 2
   const toolbar = h('div', { class: 'md-toolbar', role: 'toolbar', 'aria-label': 'Formatting' }, TOOLS.map(([glyph, name, key, run, cls]) => h('button', { type: 'button', class: 'md-tool ' + (cls || ''), 'aria-label': name, title: key ? `${name} (${key})` : name,
     onmousedown: (e) => e.preventDefault(), onclick: () => { run(); fire(); } }, glyph)));
 
-  // -- @mention suggestions
-  let sIndex = 0;
-  let sItems = [];
-  let sStart = 0;
-  const closeSuggest = () => { sItems = []; clear(suggest); suggest.classList.add('hidden'); ta.setAttribute('aria-expanded', 'false'); ta.removeAttribute('aria-activedescendant'); };
-  function pick(i) {
-    const u = sItems[i];
-    if (!u) return;
+  // -- the suggestion popup, one list for three triggers: "@" people, "#" tasks, "/" commands and templates
+  const popup = { kind: null, items: [], index: 0, start: 0 };
+  let dismissed = -1; // where Esc closed a list: it stays closed until that "@", "#" or "/" is gone, however late an answer from the server arrives
+  let forceTask = false; // "Link a task" typed a bare # on purpose, so it is a search and not the start of a heading
+  const tpl = { active: false }; // true while a template's blanks (\u2026) are being filled in
+  const tplHint = h('span', { class: 'small md-tpl-hint hidden', text: 'Tab: next blank \u00b7 Esc: stop' });
+  const closePopup = () => { popup.kind = null; popup.items = []; clear(suggest); suggest.classList.add('hidden'); ta.setAttribute('aria-expanded', 'false'); ta.removeAttribute('aria-activedescendant'); };
+  function renderPopup() {
+    clear(suggest);
+    popup.items.forEach((it, i) => suggest.append(h('div', { role: 'option', id: `${id}-o${i}`, class: 'md-suggest-item' + (i === popup.index ? ' active' : ''), 'aria-selected': String(i === popup.index),
+      onmousedown: (e) => { e.preventDefault(); pickPopup(i); } }, it.view())));
+    suggest.classList.remove('hidden');
+    // Open downward over the text when there is room, upward (over the toolbar) when the editor sits near the bottom of the screen.
+    suggest.classList.toggle('up', window.innerHeight - ta.getBoundingClientRect().top < Math.min(300, popup.items.length * 46 + 16));
+    ta.setAttribute('aria-expanded', 'true');
+    ta.setAttribute('aria-activedescendant', `${id}-o${popup.index}`);
+    const active = suggest.querySelector('.active');
+    if (active && active.scrollIntoView) active.scrollIntoView({ block: 'nearest' });
+  }
+  function openPopup(kind, label, items, start) {
+    if (!items.length || start === dismissed) { closePopup(); return; }
+    const same = popup.kind === kind && popup.start === start;
+    Object.assign(popup, { kind, items, start, index: same ? Math.min(popup.index, items.length - 1) : 0 });
+    suggest.setAttribute('aria-label', label);
+    renderPopup();
+  }
+  function pickPopup(i) {
+    const it = popup.items[i];
+    if (!it) return;
     const caret = ta.selectionStart;
-    closeSuggest();
-    replaceRange(sStart, caret, `@${u.username} `, sStart + u.username.length + 2, sStart + u.username.length + 2);
+    const start = popup.start;
+    dismissed = -1;
+    closePopup();
+    it.run(start, caret);
     fire();
   }
-  function updateSuggest() {
-    const m = /(^|[\s(])@([A-Za-z0-9._-]{0,32})$/.exec(ta.value.slice(0, ta.selectionStart));
-    if (!m || mode !== 'write') { closeSuggest(); return; }
-    const q = m[2].toLowerCase();
-    sStart = ta.selectionStart - m[2].length - 1;
-    sItems = state.users.filter((u) => u.active !== false && (!q || u.username.toLowerCase().startsWith(q) || u.display_name.toLowerCase().split(/\s+/).some((w) => w.startsWith(q)))).slice(0, 6);
-    if (!sItems.length) { closeSuggest(); return; }
-    sIndex = Math.min(sIndex, sItems.length - 1);
-    clear(suggest);
-    sItems.forEach((u, i) => suggest.append(h('div', { role: 'option', id: `${id}-o${i}`, class: 'md-suggest-item' + (i === sIndex ? ' active' : ''), 'aria-selected': String(i === sIndex), onmousedown: (e) => { e.preventDefault(); pick(i); } },
-      avatar(u), h('strong', { text: u.display_name }), h('span', { class: 'small muted', text: '@' + u.username }))));
-    suggest.classList.remove('hidden');
-    ta.setAttribute('aria-expanded', 'true');
-    ta.setAttribute('aria-activedescendant', `${id}-o${sIndex}`);
+  const words = (u) => u.display_name.toLowerCase().split(/\s+/);
+  function peopleItems(q) {
+    return state.users.filter((u) => u.active !== false && (!q || u.username.toLowerCase().startsWith(q) || words(u).some((w) => w.startsWith(q)))).slice(0, 6).map((u) => ({
+      view: () => [avatar(u), h('strong', { text: u.display_name }), h('span', { class: 'small muted', text: '@' + u.username })],
+      run: (start, caret) => { const t = `@${u.username} `; replaceRange(start, caret, t, start + t.length, start + t.length); },
+    }));
   }
-
-  function fire() { updateCounter(); updateSuggest(); if (onInput) onInput(ta.value); }
+  // "#" + words searches tasks; a bare "#" (not at the start of a line, where it begins a heading) lists the project's latest.
+  const taskCache = new Map();
+  let taskTimer;
+  function taskItems(q) {
+    const key = q.trim();
+    const found = taskCache.get(key);
+    if (!found) {
+      if (!key && !project) return [];
+      clearTimeout(taskTimer);
+      taskTimer = setTimeout(async () => {
+        try {
+          const data = await api('/tasks', { query: { q: key, project: key ? '' : project, limit: 6, sort: '-updated_at' } });
+          taskCache.set(key, data.items);
+          if (document.activeElement === ta) updatePopup();
+        } catch (e) { /* the list simply does not appear */ }
+      }, 150);
+      return [];
+    }
+    return found.map((t) => ({
+      view: () => [statusBadge(t.status), h('strong', { text: t.key }), h('span', { class: 'ellipsis md-suggest-title', text: t.title })],
+      run: (start, caret) => { const text = t.key + ' '; replaceRange(start, caret, text, start + text.length, start + text.length); },
+    }));
+  }
+  // "/" commands. Line commands set the prefix of the line the "/" was typed on (so "buy milk /check" becomes "- [ ] buy milk");
+  // block commands insert a block of their own.
+  function slashLine(start, caret, prefix) {
+    const v = ta.value;
+    const lineStart = v.lastIndexOf('\n', start - 1) + 1;
+    let lineEnd = v.indexOf('\n', caret);
+    if (lineEnd < 0) lineEnd = v.length;
+    const text = (v.slice(lineStart, start).trim() + ' ' + v.slice(caret, lineEnd).trim()).trim().replace(STRIP, '$1');
+    replaceRange(lineStart, lineEnd, prefix + text, lineStart + prefix.length + text.length, lineStart + prefix.length + text.length);
+  }
+  function slashBlock(start, caret, text, from, to) {
+    const v = ta.value;
+    const lineStart = v.lastIndexOf('\n', start - 1) + 1;
+    const typed = v.slice(lineStart, start).trim() !== '';
+    const at = typed ? start : lineStart;
+    const lead = typed ? '\n' : '';
+    replaceRange(at, caret, lead + text, at + lead.length + from, at + lead.length + to);
+  }
+  const lineCmd = (prefix) => (start, caret) => slashLine(start, caret, prefix);
+  const blockCmd = (text, from, to) => (start, caret) => slashBlock(start, caret, text, from, to);
+  const insertCmd = (text) => (start, caret) => replaceRange(start, caret, text, start + text.length, start + text.length);
+  const COMMANDS = [
+    { title: 'Heading 1', hint: 'Large section title', glyph: 'H1', words: 'heading title h1', run: lineCmd('# ') },
+    { title: 'Heading 2', hint: 'Medium section title', glyph: 'H2', words: 'heading title h2', run: lineCmd('## ') },
+    { title: 'Heading 3', hint: 'Small section title', glyph: 'H3', words: 'heading title h3', run: lineCmd('### ') },
+    { title: 'Bulleted list', hint: 'A simple list', glyph: '\u2022', words: 'bullet list ul', run: lineCmd('- ') },
+    { title: 'Numbered list', hint: 'Steps in order', glyph: '1.', words: 'number ordered list ol', run: lineCmd('1. ') },
+    { title: 'Checklist', hint: 'Boxes you can tick', glyph: '\u2611', words: 'checklist todo task checkbox', run: lineCmd('- [ ] ') },
+    { title: 'Quote', hint: 'Set text apart', glyph: '\u275d', words: 'quote blockquote', run: lineCmd('> ') },
+    { title: 'Code block', hint: 'Monospaced, kept as typed', glyph: '{ }', words: 'code snippet fence', run: blockCmd('```\n\n```\n', 4, 4) },
+    { title: 'Table', hint: 'Three columns to start', glyph: '\u25a6', words: 'table grid columns', run: blockCmd('| Column 1 | Column 2 | Column 3 |\n|---|---|---|\n| \u2026 | \u2026 | \u2026 |\n', 2, 10) },
+    { title: 'Divider', hint: 'A horizontal rule', glyph: '\u2015', words: 'divider rule line hr separator', run: blockCmd('---\n', 4, 4) },
+    { title: "Today's date", hint: () => state.today, glyph: '\u25f7', words: 'date today day', run: (start, caret) => insertCmd(state.today + ' ')(start, caret) },
+    { title: 'Mention a person', hint: 'Pick from the team', glyph: '@', words: 'mention person people user at', run: insertCmd('@') },
+    { title: 'Link a task', hint: 'Search tasks by title or key', glyph: '#', words: 'task link ticket issue reference', run: (start, caret) => { insertCmd('#')(start, caret); forceTask = true; } },
+  ];
+  let templates = null;
+  // Fetched once the editor is focused, so they are there before "/" is typed. If the answer is late, the menu appears (or fills in) when it arrives, unless the user dismissed it.
+  function loadTemplates() {
+    if (templates !== null) return;
+    templates = [];
+    mdTemplates().then((list) => { templates = list; if (document.activeElement === ta) updatePopup(); });
+  }
+  ta.addEventListener('focus', loadTemplates);
+  const slashCommands = () => {
+    const all = COMMANDS.slice();
+    for (const t of templates || []) {
+      all.push({ title: 'Template: ' + t.title, hint: t.description, glyph: '\u2630', words: 'template ' + t.title.toLowerCase(), run: (start, caret) => {
+        const text = t.body.endsWith('\n') ? t.body : t.body + '\n';
+        const i = text.indexOf('\u2026');
+        slashBlock(start, caret, text, i < 0 ? text.length : i, i < 0 ? text.length : i + 1);
+        tpl.active = i >= 0;
+        tplHint.classList.toggle('hidden', !tpl.active);
+      } });
+    }
+    return all;
+  };
+  function commandItems(q) {
+    const query = q.trim().toLowerCase();
+    const hit = (c) => !query || c.title.toLowerCase().split(/[\s:]+/).some((w) => w.startsWith(query)) || c.words.split(/\s+/).some((w) => w.startsWith(query)) || c.title.toLowerCase().startsWith(query);
+    return slashCommands().filter(hit).map((c) => ({
+      view: () => [h('span', { class: 'md-glyph', 'aria-hidden': 'true', text: c.glyph }), h('span', { class: 'md-cmd' }, h('strong', { text: c.title }), h('span', { class: 'small muted', text: typeof c.hint === 'function' ? c.hint() : c.hint }))],
+      run: c.run,
+    }));
+  }
+  function updatePopup() {
+    if (mode !== 'write' || ta.selectionStart !== ta.selectionEnd) { closePopup(); return; }
+    const caret = ta.selectionStart;
+    const upto = ta.value.slice(0, caret);
+    const line = upto.slice(upto.lastIndexOf('\n') + 1);
+    if (forceTask && !/#[^\n#]{0,39}$/.test(line)) forceTask = false;
+    let m = /(^|[\s(])@([A-Za-z0-9._-]{0,32})$/.exec(line);
+    if (m) { openPopup('person', 'People to mention', peopleItems(m[2].toLowerCase()), caret - m[2].length - 1); return; }
+    m = /(^|[\s(])#(\S[^\n#]{0,39}|)$/.exec(line);
+    if (m) {
+      if (m[2] === '' && line === '#' && !forceTask) { closePopup(); return; } // the start of a heading, not a task search
+      const items = taskItems(m[2]);
+      if (items.length) openPopup('task', 'Tasks', items, caret - m[2].length - 1); else closePopup();
+      return;
+    }
+    m = /(^|\s)\/([A-Za-z0-9 ]{0,20})$/.exec(line);
+    if (m) {
+      loadTemplates();
+      openPopup('command', 'Commands', commandItems(m[2]), caret - m[2].length - 1);
+      return;
+    }
+    dismissed = -1;
+    closePopup();
+  }
+  const endTemplate = () => { tpl.active = false; tplHint.classList.add('hidden'); };
+  function fire() { updateCounter(); updatePopup(); if (tpl.active && !ta.value.includes('\u2026')) endTemplate(); if (onInput) onInput(ta.value); }
   function updateCounter() { counter.textContent = ta.value.length > maxLength * 0.8 ? `${ta.value.length.toLocaleString()} / ${maxLength.toLocaleString()}` : ''; }
 
+  // Smart paste: a web address pasted over selected text makes it a link; cells copied from a spreadsheet become a table.
+  ta.addEventListener('paste', (e) => {
+    const text = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
+    if (!text || mode !== 'write') return;
+    const s = ta.selectionStart;
+    const en = ta.selectionEnd;
+    const sel = ta.value.slice(s, en);
+    const url = text.trim();
+    if (sel && !sel.includes('\n') && /^https?:\/\/[^\s<>"']+$/.test(url)) {
+      e.preventDefault();
+      const link = `[${sel}](${url})`;
+      replaceRange(s, en, link, s + link.length, s + link.length);
+      fire();
+      return;
+    }
+    const table = mdTsvToTable(text);
+    if (table) {
+      e.preventDefault();
+      const lead = s > 0 && ta.value[s - 1] !== '\n' ? '\n' : '';
+      replaceRange(s, en, lead + table, s + lead.length + table.length, s + lead.length + table.length);
+      toast('Pasted as a table. Ctrl+Z undoes it.', 'ok');
+      fire();
+    }
+  });
+
   ta.addEventListener('input', fire);
-  ta.addEventListener('click', updateSuggest);
-  ta.addEventListener('blur', () => setTimeout(closeSuggest, 120));
+  ta.addEventListener('click', updatePopup);
+  ta.addEventListener('blur', () => setTimeout(() => { if (document.activeElement !== ta) closePopup(); }, 120)); // (a click on an item must not close it first; refocusing must keep it)
   ta.addEventListener('keydown', (e) => {
     const mod = e.ctrlKey || e.metaKey;
-    if (sItems.length && !suggest.classList.contains('hidden')) {
-      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); sIndex = (sIndex + (e.key === 'ArrowDown' ? 1 : sItems.length - 1)) % sItems.length; updateSuggest(); return; }
-      if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); pick(sIndex); return; }
-      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeSuggest(); return; }
+    if (popup.items.length && !suggest.classList.contains('hidden')) {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); popup.index = (popup.index + (e.key === 'ArrowDown' ? 1 : popup.items.length - 1)) % popup.items.length; renderPopup(); return; }
+      if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); pickPopup(popup.index); return; }
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); dismissed = popup.start; closePopup(); return; }
+    }
+    if (tpl.active && !mod && !e.altKey) {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); endTemplate(); return; } // stop filling in; the next Esc closes the dialog as usual
+      if (e.key === 'Tab') { // jump between the blanks of a template
+        const v = ta.value;
+        let i = e.shiftKey ? v.lastIndexOf('\u2026', ta.selectionStart - 1) : v.indexOf('\u2026', ta.selectionEnd);
+        if (i < 0) i = e.shiftKey ? v.lastIndexOf('\u2026') : v.indexOf('\u2026');
+        if (i < 0) { endTemplate(); return; }
+        e.preventDefault();
+        ta.setSelectionRange(i, i + 1);
+        return;
+      }
     }
     if (mod && e.key === 'Enter' && onSubmit) { e.preventDefault(); onSubmit(); return; }
     if (mod && !e.shiftKey && !e.altKey) {
@@ -1114,7 +1288,7 @@ function mdEditor({ value = '', label, placeholder = '', rows = 6, maxLength = 2
     for (const b of toolbar.children) b.disabled = next === 'preview';
     preview.classList.toggle('hidden', next !== 'preview');
     ta.classList.toggle('hidden', next === 'preview');
-    closeSuggest();
+    closePopup();
     if (next === 'write') { ta.focus(); return; }
     const mine = ++previewSeq;
     const text = ta.value;
@@ -1131,7 +1305,7 @@ function mdEditor({ value = '', label, placeholder = '', rows = 6, maxLength = 2
   const wrapper = h('div', { class: 'md-editor' },
     h('div', { class: 'md-editor-head' }, h('div', { class: 'md-tabs', role: 'group', 'aria-label': 'Editor mode' }, writeTab, previewTab), toolbar, h('span', { class: 'spacer' }), helpBtn),
     guide, h('div', { class: 'md-editor-body' }, ta, preview, suggest),
-    h('div', { class: 'row small' }, h('span', { class: 'muted', text: submitHint || '' }), h('span', { class: 'spacer' }), counter));
+    h('div', { class: 'row small' }, h('span', { class: 'muted', text: (submitHint ? submitHint + ' \u00b7 ' : '') + '/ commands \u00b7 # tasks \u00b7 @ people' }), tplHint, h('span', { class: 'spacer' }), counter));
   updateCounter();
   return { node: wrapper, textarea: ta, value: () => ta.value, focus: () => ta.focus() };
 }
@@ -1207,7 +1381,7 @@ async function openTask(key) {
       await patch({ description: next });
     };
     if (drafts.editingDesc) {
-      const ed = mdEditor({ value: drafts.description ?? task.description, label: 'Description', rows: 8, maxLength: 20000, submitHint: 'Ctrl+Enter to save',
+      const ed = mdEditor({ value: drafts.description ?? task.description, label: 'Description', rows: 8, maxLength: 20000, submitHint: 'Ctrl+Enter to save', project: task.project,
         placeholder: 'Add a description\u2026 Markdown works: **bold**, lists, `code`, task keys like ' + task.project + '-1 and @name',
         onInput: (v) => { drafts.description = v; }, onSubmit: () => save.click() });
       const save = h('button', { class: 'btn small primary', onclick: act(async () => {
@@ -1262,7 +1436,7 @@ async function openTask(key) {
       editable ? h('div', { class: 'row wrap', style: { marginTop: '6px' } }, hours, day, note, log) : null);
   }
   function commentsSection() {
-    const composer = mdEditor({ value: drafts.comment, label: 'New comment', rows: 3, maxLength: 10000, submitHint: 'Ctrl+Enter to post', onInput: (v) => { drafts.comment = v; }, onSubmit: () => post.click(),
+    const composer = mdEditor({ value: drafts.comment, label: 'New comment', rows: 3, maxLength: 10000, submitHint: 'Ctrl+Enter to post', project: task.project, onInput: (v) => { drafts.comment = v; }, onSubmit: () => post.click(),
       placeholder: 'Write a comment\u2026 Markdown works; use @username to mention someone, or a task key like ' + task.project + '-1' });
     const post = h('button', { class: 'btn small primary', onclick: act(async () => { const text = composer.value(); if (!text.trim()) return; await api(`/tasks/${key}/comments`, { method: 'POST', body: { body: text } }); drafts.comment = ''; await reload(); }) }, 'Comment');
     return h('div', { class: 'section' }, h('h3', { text: `Comments (${comments.length})` }),
@@ -1282,7 +1456,7 @@ async function openTask(key) {
       editable ? h('div', { class: 'stack', style: { marginTop: '8px' } }, composer.node, h('div', {}, post)) : null);
   }
   function editComment(c) {
-    const ed = mdEditor({ value: c.body, label: 'Edit comment', rows: 8, maxLength: 10000, onSubmit: () => save.click(), submitHint: 'Ctrl+Enter to save' });
+    const ed = mdEditor({ value: c.body, label: 'Edit comment', rows: 8, maxLength: 10000, onSubmit: () => save.click(), submitHint: 'Ctrl+Enter to save', project: task.project });
     const save = h('button', { class: 'btn primary', onclick: () => guarded(save, async () => { await api('/comments/' + c.id, { method: 'PATCH', body: { body: ed.value() } }); m.close(); await reload(); }) }, 'Save');
     const m = openModal({ title: 'Edit comment', content: ed.node, footer: [h('button', { class: 'btn', onclick: () => m.close() }, 'Cancel'), save] });
   }

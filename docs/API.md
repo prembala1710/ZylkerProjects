@@ -29,6 +29,7 @@ Tasks are addressed by key (`WEB-12`), projects by key (`WEB`), users by numeric
 | `GET /api/health` | public | `{"status": "ok", "version": ...}` - for load balancers |
 | `GET /api/meta` | viewer | Enumerations, the workflow transition map, server `today` and timezone |
 | `GET /api/me` | viewer | The authenticated user |
+| `GET /api/markdown/templates` | viewer | The ready-made texts the editor's `/` menu inserts (bug report, user story, definition of done, meeting notes, decision record, risk register): `{items: [{id, title, description, body}]}`. `body` is Markdown; `{today}` is already today's date in the organisation's time zone, and each `\u2026` is a blank to fill in |
 | `POST /api/markdown/render` | viewer | `{texts: [string, ...]}` (1-50 texts, each up to 50,000 characters, 200,000 in all). Returns `{items: [{blocks}]}`: each text as a block tree the UI draws without parsing markup, with `WEB-12` resolved to the task's real title and status and `@name` to an active user (anything that does not resolve stays text). Changes nothing and takes no write lock. See *Markdown* below |
 
 ## Markdown

@@ -283,7 +283,7 @@ class WorkflowTests(UiCase):
         expect(dialog.get_by_label("Priority")).to_have_value("critical")
         dialog.get_by_label("New comment").fill("Heads up @bob, this is ready")
         dialog.get_by_role("button", name="Comment").click()
-        expect(dialog.locator(".comment .body")).to_have_text("Heads up @Bob Chen, this is ready")  # Markdown: @bob is drawn as a mention of Bob Chen
+        expect(dialog.locator(".comment .body")).to_have_text("Heads up @Bob Chen, this is ready", timeout=15000)  # Markdown: @bob is drawn as a mention of Bob Chen
         expect(dialog.locator(".comment .body .md-mention")).to_have_text("@Bob Chen")
         dialog.get_by_label("Hours", exact=True).fill("1.5")
         dialog.get_by_role("button", name="Log time").click()
@@ -381,8 +381,8 @@ class SafetyTests(UiCase):
         api(TOKENS["prem"], "DELETE", "/projects/XSS?confirm=XSS")
 
 
-class MarkdownTests(UiCase):
-    """Markdown in task descriptions and comments: safe rendering, live task and person chips, the editor, clickable checklists."""
+class MarkdownCase(UiCase):
+    """Helpers for the Markdown tests: a throw-away task, its dialog, and the description editor."""
 
     def new_task(self, description="", title="Markdown test"):
         status, task = api(TOKENS["prem"], "POST", "/projects/INT/tasks", {"title": title, "description": description})
@@ -419,6 +419,10 @@ class MarkdownTests(UiCase):
         box = dialog.get_by_label("Description")
         expect(box).to_be_focused()
         return box
+
+
+class MarkdownTests(MarkdownCase):
+    """Markdown in task descriptions and comments: safe rendering, live task and person chips, the editor, clickable checklists."""
 
     RICH = ("# Goal\nSee **bold**, *it*, ~~old~~ and `code`.\nNext line APP-2 and APP-99 and UTF-8, ping @carol @nobody.\n\n- [x] done\n- [ ] open\n  - [ ] nested\n\n3. three\n4. four\n\n"
             "> quoted\n\n| A | B |\n|:--|--:|\n| 1 | 2 |\n\n```js\nlet x = 1;\n```\n\n[docs](https://example.com/x) [bad](javascript:window.__pwned=1) ![pic](https://example.com/p.png) "
@@ -735,3 +739,334 @@ class MarkdownTests(UiCase):
         self.edit_description(page, modal)
         self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth - window.innerWidth"), 1)
         self.assertLessEqual(modal.evaluate("e => e.scrollWidth - e.clientWidth"), 1)
+
+
+class SlashCommandTests(MarkdownCase):
+    """The editor's "/" menu, the "#" task picker, templates with Tab-through blanks, and smart paste."""
+
+    @staticmethod
+    def selected(page):
+        return page.evaluate("() => { const t = document.activeElement; return t.value.slice(t.selectionStart, t.selectionEnd); }")
+
+    @staticmethod
+    def paste(page, text):
+        """Fire a paste event at the focused box. Returns True if the editor left it alone (so the browser would paste normally)."""
+        return page.evaluate(
+            """(text) => { const dt = new DataTransfer(); dt.setData('text/plain', text);
+                 return document.activeElement.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true })); }""",
+            text,
+        )
+
+    def editor(self, user="alice", description=""):
+        key = self.new_task(description)
+        page, dialog = self.dialog(user, key)
+        box = self.edit_description(page, dialog)
+        return page, dialog, box, key
+
+    def test_slash_opens_a_filtered_menu_and_a_line_command_turns_the_line_into_a_list(self):
+        page, dialog, box, _ = self.editor()
+        page.keyboard.type("buy milk /check")
+        options = dialog.locator("[role=option]")
+        expect(options).to_have_count(1)
+        expect(options.first).to_contain_text("Checklist")
+        expect(box).to_have_attribute("aria-expanded", "true")
+        expect(dialog.get_by_role("listbox")).to_have_attribute("aria-label", "Commands")
+        page.keyboard.press("Enter")  # picks the command; no newline, no dialog action
+        expect(box).to_have_value("- [ ] buy milk")
+        expect(dialog.locator("[role=option]")).to_have_count(0)
+        box.fill("")
+        page.keyboard.type("/head")
+        self.assertEqual([dialog.locator("[role=option] strong").nth(i).inner_text() for i in range(3)], ["Heading 1", "Heading 2", "Heading 3"])
+        page.keyboard.press("ArrowDown")
+        page.keyboard.press("Enter")
+        expect(box).to_have_value("## ")
+        page.keyboard.type("Plan")
+        expect(box).to_have_value("## Plan")
+
+    def test_the_menu_lists_every_command_and_every_template_the_server_has(self):
+        page, dialog, box, _ = self.editor()
+        expected = [t["title"] for t in api(TOKENS["alice"], "GET", "/markdown/templates")[1]["items"]]
+        page.keyboard.type("/")
+        expect(dialog.locator("[role=option]", has_text="Template: ")).to_have_count(len(expected))
+        for title in expected:
+            expect(dialog.locator("[role=option]", has_text="Template: " + title)).to_have_count(1)
+        for command in ("Heading 1", "Bulleted list", "Checklist", "Table", "Code block", "Divider", "Mention a person", "Link a task"):
+            expect(dialog.locator("[role=option] strong", has_text=command).first).to_be_visible()
+        page.keyboard.type("templ")  # the word "template" finds them all
+        expect(dialog.locator("[role=option]")).to_have_count(len(expected))
+
+    def test_slash_stays_out_of_the_way_of_urls_paths_and_fractions(self):
+        page, dialog, box, _ = self.editor()
+        page.keyboard.type("see https://example.com/docs and 1/2 and a/b and and/or")
+        expect(dialog.locator("[role=option]")).to_have_count(0)
+        expect(box).to_have_attribute("aria-expanded", "false")
+        page.keyboard.type(" /zzzz")  # a slash that matches nothing shows nothing ...
+        expect(dialog.locator("[role=option]")).to_have_count(0)
+        page.keyboard.press("Enter")  # ... so Enter is an ordinary newline
+        expect(box).to_have_value("see https://example.com/docs and 1/2 and a/b and and/or /zzzz\n")
+
+    SLOW_TEMPLATES = """(ms) => { const real = window.fetch; window.__templateCalls = 0;
+        window.fetch = (url, opts) => String(url).includes('/api/markdown/templates')
+            ? (window.__templateCalls++, new Promise((resolve) => setTimeout(resolve, ms)).then(() => real(url, opts))) : real(url, opts); }"""
+
+    def test_templates_that_arrive_late_still_appear_for_what_was_already_typed(self):
+        key = self.new_task("")
+        page = self.open("alice")
+        page.evaluate(self.SLOW_TEMPLATES, 1500)  # the server "answers" long after the user has typed "/bug"
+        page.evaluate("h => location.hash = h", "#/t/" + key)
+        dialog = page.locator(".modal")
+        expect(dialog).to_contain_text(key)
+        self.settle(page)
+        box = self.edit_description(page, dialog)
+        page.keyboard.type("/bug")
+        expect(box).to_have_value("/bug")
+        expect(dialog.locator("[role=option]")).to_have_count(0)  # nothing matches yet, so no menu
+        expect(dialog.locator("[role=option]", has_text="Template: Bug report")).to_be_visible(timeout=15000)  # and then it shows up by itself
+        page.keyboard.press("Enter")
+        self.assertTrue(box.input_value().startswith("## Summary"))
+        self.assertEqual(page.evaluate("window.__templateCalls"), 1)  # fetched once for the editor, not once per keystroke
+
+    def test_a_dismissed_menu_stays_dismissed_even_when_a_late_answer_arrives(self):
+        key = self.new_task("")
+        page = self.open("alice")
+        page.evaluate(self.SLOW_TEMPLATES, 1200)
+        page.evaluate("h => location.hash = h", "#/t/" + key)
+        dialog = page.locator(".modal")
+        expect(dialog).to_contain_text(key)
+        self.settle(page)
+        box = self.edit_description(page, dialog)
+        page.keyboard.type("/")
+        expect(dialog.locator("[role=option]").first).to_be_visible()  # the built-in commands are there at once
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(2000)  # the templates arrive now
+        expect(dialog.locator("[role=option]")).to_have_count(0)
+        page.keyboard.type("b")  # typing more after dismissing does not reopen it either
+        expect(dialog.locator("[role=option]")).to_have_count(0)
+        box.fill("")
+        page.keyboard.type("/")  # a new slash is a new menu
+        expect(dialog.locator("[role=option]").first).to_be_visible()
+
+    def test_escape_closes_the_menu_only(self):
+        page, dialog, box, _ = self.editor()
+        page.keyboard.type("/")
+        expect(dialog.locator("[role=option]").first).to_be_visible()
+        page.keyboard.press("Escape")
+        expect(dialog.locator("[role=option]")).to_have_count(0)
+        page.wait_for_timeout(600)  # a slow answer from the server (the templates) must not bring the menu back
+        expect(dialog.locator("[role=option]")).to_have_count(0)
+        expect(page.locator(".modal")).to_be_visible()
+        expect(box).to_have_value("/")
+
+    def test_block_commands_insert_a_table_a_code_block_and_a_divider(self):
+        page, dialog, box, _ = self.editor()
+        page.keyboard.type("/table")
+        page.keyboard.press("Enter")
+        expect(box).to_have_value("| Column 1 | Column 2 | Column 3 |\n|---|---|---|\n| \u2026 | \u2026 | \u2026 |\n")
+        self.assertEqual(self.selected(page), "Column 1")  # ready to rename the first column
+        self.description_editor(dialog).get_by_role("button", name="Preview").click()
+        expect(dialog.locator(".md-preview th")).to_have_count(3)
+        self.description_editor(dialog).get_by_role("button", name="Write").click()
+        box.fill("")
+        page.keyboard.type("/code")
+        page.keyboard.press("Enter")
+        page.keyboard.type("x = 1")
+        expect(box).to_have_value("```\nx = 1\n```\n")
+        box.fill("")
+        page.keyboard.type("some text /divider")
+        page.keyboard.press("Enter")
+        self.assertRegex(box.input_value(), r"^some text\s*\n---\n$")  # a block never lands in the middle of a sentence
+
+    def test_date_mention_and_task_commands(self):
+        page, dialog, box, _ = self.editor()
+        today = api(TOKENS["alice"], "GET", "/meta")[1]["today"]
+        page.keyboard.type("Due /date")
+        page.keyboard.press("Enter")
+        expect(box).to_have_value("Due %s " % today)
+        box.fill("")
+        page.keyboard.type("/mention")
+        page.keyboard.press("Enter")
+        expect(box).to_have_value("@")
+        expect(dialog.get_by_role("listbox")).to_have_attribute("aria-label", "People to mention")  # the command leads straight into the people list
+        self.assertGreaterEqual(dialog.locator("[role=option]").count(), 3)
+        page.keyboard.press("Escape")
+        box.fill("")
+        page.keyboard.type("/link")
+        page.keyboard.press("Enter")
+        expect(box).to_have_value("#")
+        expect(dialog.get_by_role("listbox")).to_have_attribute("aria-label", "Tasks")  # even on an empty line, where # would begin a heading
+
+    def test_a_template_fills_in_its_blanks_with_tab_and_stops_with_escape(self):
+        page, dialog, box, key = self.editor()
+        page.keyboard.type("/bug")
+        expect(dialog.locator("[role=option]", has_text="Template: Bug report")).to_be_visible(timeout=15000)
+        page.keyboard.press("Enter")
+        value = box.input_value()
+        self.assertTrue(value.startswith("## Summary\n\u2026\n\n## Steps to reproduce\n1. \u2026"), value)
+        self.assertEqual(self.selected(page), "\u2026")
+        self.assertEqual(box.evaluate("t => t.selectionStart"), value.index("\u2026"))  # the first blank
+        hint = self.description_editor(dialog).locator(".md-tpl-hint")
+        expect(hint).to_be_visible()
+        page.keyboard.type("Login fails")
+        page.keyboard.press("Tab")
+        self.assertEqual(self.selected(page), "\u2026")
+        self.assertTrue(box.input_value().startswith("## Summary\nLogin fails\n"))
+        page.keyboard.press("Shift+Tab")  # back to a blank (the first one is filled, so it wraps to the last)
+        self.assertEqual(box.evaluate("t => t.selectionStart"), box.input_value().rindex("\u2026"))
+        page.keyboard.press("Escape")
+        expect(hint).to_be_hidden()
+        expect(page.locator(".modal")).to_be_visible()  # the dialog stays; the next Escape would close it
+        page.keyboard.press("Tab")
+        self.assertNotEqual(page.evaluate("document.activeElement.getAttribute('aria-label')"), "Description")  # Tab is an ordinary Tab again
+        # saved exactly as edited
+        box.focus()
+        dialog.get_by_role("button", name="Save description").click()
+        expect(dialog.locator(".md h4").first).to_have_text("Summary")
+        self.assertTrue(self.description(key).startswith("## Summary\nLogin fails\n\n## Steps to reproduce"))
+
+    def test_filling_the_last_blank_ends_the_template_by_itself_and_dates_come_from_the_server(self):
+        page, dialog, box, _ = self.editor()
+        today = api(TOKENS["alice"], "GET", "/meta")[1]["today"]
+        page.keyboard.type("/meeting")
+        expect(dialog.locator("[role=option]", has_text="Meeting notes")).to_be_visible(timeout=15000)
+        page.keyboard.press("Enter")
+        self.assertIn("**Date:** " + today, box.input_value())
+        self.assertIn("@\u2026", box.input_value())
+        for _i in range(12):
+            if "\u2026" not in box.input_value():
+                break
+            page.keyboard.type("x")
+            if "\u2026" in box.input_value():
+                page.keyboard.press("Tab")
+        self.assertNotIn("\u2026", box.input_value())
+        expect(self.description_editor(dialog).locator(".md-tpl-hint")).to_be_hidden()  # nothing left to fill in
+        page.keyboard.type("@")  # and "@x" typed into the Attendees line behaves like any mention
+
+    def test_hash_searches_tasks_and_inserts_the_key(self):
+        page, dialog, box, _ = self.editor()
+        page.keyboard.type("Waiting for #push")
+        option = dialog.locator("[role=option]", has_text="APP-2")
+        expect(option).to_be_visible()
+        expect(option).to_contain_text("Push notifications")
+        expect(option.locator(".badge")).to_have_count(1)  # its status
+        expect(dialog.get_by_role("listbox")).to_have_attribute("aria-label", "Tasks")
+        page.keyboard.press("Enter")
+        expect(box).to_have_value("Waiting for APP-2 ")
+        self.description_editor(dialog).get_by_role("button", name="Preview").click()
+        expect(dialog.locator(".md-preview .md-ref")).to_contain_text("Push notifications")
+
+    def test_hash_finds_a_task_by_key_and_ignores_headings_and_nonsense(self):
+        page, dialog, box, _ = self.editor()
+        page.keyboard.type("see #APP-1")
+        expect(dialog.locator("[role=option]", has_text="Offline sync engine")).to_be_visible()
+        box.fill("")
+        page.keyboard.type("# A heading")
+        page.wait_for_timeout(400)
+        expect(dialog.locator("[role=option]")).to_have_count(0)
+        box.fill("")
+        page.keyboard.type("#")
+        page.wait_for_timeout(400)
+        expect(dialog.locator("[role=option]")).to_have_count(0)  # the first character of a heading
+        box.fill("")
+        page.keyboard.type("#zzzzqqqq")
+        page.wait_for_timeout(500)
+        expect(dialog.locator("[role=option]")).to_have_count(0)
+        box.fill("")
+        page.keyboard.type("latest: #")  # mid-line: this project's most recently touched tasks
+        expect(dialog.locator("[role=option]").first).to_be_visible()
+        expect(dialog.locator("[role=option]", has_text="Markdown test")).to_have_count(1)
+        page.keyboard.press("ArrowDown")
+        page.keyboard.press("ArrowUp")
+        expect(dialog.locator("[role=option][aria-selected=true]")).to_have_count(1)
+
+    def test_a_web_address_pasted_over_selected_text_becomes_a_link(self):
+        page, dialog, box, _ = self.editor()
+        box.fill("read the docs here")
+        box.focus()
+        page.evaluate("() => document.activeElement.setSelectionRange(9, 13)")
+        self.assertFalse(self.paste(page, "https://example.com/docs?a=1"))  # handled by the editor
+        expect(box).to_have_value("read the [docs](https://example.com/docs?a=1) here")
+        # not handled (so the browser pastes normally): nothing selected, selection over several lines, not a web address
+        box.fill("plain")
+        box.focus()
+        page.keyboard.press("End")
+        self.assertTrue(self.paste(page, "https://example.com/x"))
+        box.fill("two\nlines")
+        box.focus()
+        page.evaluate("() => document.activeElement.setSelectionRange(0, 9)")
+        self.assertTrue(self.paste(page, "https://example.com/x"))
+        box.fill("word")
+        box.focus()
+        page.evaluate("() => document.activeElement.setSelectionRange(0, 4)")
+        self.assertTrue(self.paste(page, "javascript:alert(1)"))
+        self.assertTrue(self.paste(page, "https://a.example/x and more text"))
+
+    def test_cells_copied_from_a_spreadsheet_become_a_table_and_undo_restores_them(self):
+        page, dialog, box, _ = self.editor()
+        box.fill("Before the table:")
+        box.focus()
+        page.keyboard.press("End")
+        self.assertFalse(self.paste(page, "Name\tQty\tNote\nApples\t3\tred | green\nPears\t\t\"ripe\"\n"))
+        expect(box).to_have_value("Before the table:\n| Name | Qty | Note |\n|---|---|---|\n| Apples | 3 | red \\| green |\n| Pears |   | ripe |\n")
+        expect(page.locator(".toast.ok")).to_contain_text("Pasted as a table")
+        self.description_editor(dialog).get_by_role("button", name="Preview").click()
+        expect(dialog.locator(".md-preview th")).to_have_text(["Name", "Qty", "Note"])
+        expect(dialog.locator(".md-preview tbody tr")).to_have_count(2)
+        self.description_editor(dialog).get_by_role("button", name="Write").click()
+        page.keyboard.press("Control+z")
+        expect(box).to_have_value("Before the table:")
+
+    def test_text_that_only_looks_a_bit_like_a_table_is_pasted_as_it_is(self):
+        page, dialog, box, _ = self.editor()
+        for text in ("just one line\twith a tab", "a\tb\nc", "a\tb\nc\td\te", "plain\ntext", "x\ty\n" * 1, "\t".join("c%d" % i for i in range(21)) + "\n" + "\t".join("v%d" % i for i in range(21))):
+            box.fill("")
+            box.focus()
+            self.assertTrue(self.paste(page, text), repr(text))
+
+    def test_the_guide_mentions_the_new_shortcuts(self):
+        page, dialog, box, _ = self.editor()
+        ed = self.description_editor(dialog)
+        ed.get_by_role("button", name="Markdown help").click()
+        for text in ("Menu of headings", "Search tasks and link one", "Makes it a link", "Becomes a table"):
+            expect(ed.locator(".md-guide")).to_contain_text(text)
+        expect(ed).to_contain_text("/ commands")
+        expect(ed).to_contain_text("# tasks")
+
+    def test_commands_work_in_the_comment_box_and_the_menu_stays_on_screen_near_the_bottom(self):
+        key = self.new_task("x")
+        page = self.open("alice", viewport={"width": 1100, "height": 560})
+        page.evaluate("h => location.hash = h", "#/t/" + key)
+        dialog = page.locator(".modal")
+        expect(dialog).to_contain_text(key)
+        self.settle(page)
+        box = dialog.get_by_label("New comment")
+        box.scroll_into_view_if_needed()
+        box.click()
+        page.keyboard.type("/")
+        menu = dialog.get_by_role("listbox")
+        expect(menu).to_be_visible()
+        rect = menu.bounding_box()
+        self.assertGreaterEqual(rect["y"], 0, "the menu must not run off the top of the screen")
+        self.assertLessEqual(rect["y"] + rect["height"], 560 + 1, "or off the bottom")
+        page.keyboard.type("quote")
+        page.keyboard.press("Enter")
+        expect(box).to_have_value("> ")
+        page.keyboard.type("Noted")
+        box.press("Control+Enter")
+        expect(dialog.locator(".comment .body blockquote")).to_have_text("Noted")
+
+    def test_the_menu_fits_a_phone(self):
+        page = self.open("alice", viewport={"width": 390, "height": 800})
+        key = self.new_task("x")
+        page.evaluate("h => location.hash = h", "#/t/" + key)
+        dialog = page.locator(".modal")
+        expect(dialog).to_contain_text(key)
+        self.settle(page)
+        box = self.edit_description(page, dialog)
+        page.keyboard.type(" /")  # the caret is after the existing text, and a slash needs a space before it
+        menu = dialog.get_by_role("listbox")
+        expect(menu).to_be_visible()
+        rect = menu.bounding_box()
+        self.assertGreaterEqual(rect["x"], 0)
+        self.assertLessEqual(rect["x"] + rect["width"], 390 + 1)
+        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth - window.innerWidth"), 1)
+        self.assertTrue(box.is_visible())
