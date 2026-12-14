@@ -18,7 +18,7 @@ from .domain import (
     TRANSITIONS,
 )
 from .errors import NotFound, ValidationError
-from .services import activity, collab, csvio, deps, milestones, projects, reports, taskrefs, tasks, users
+from .services import activity, collab, csvio, deps, markdown, milestones, projects, reports, taskrefs, tasks, users
 from .util import truthy
 
 
@@ -72,6 +72,31 @@ def meta(ctx, req):
 @route("GET", "/api/me")
 def me(ctx, req):
     return users.public(ctx.user)
+
+
+# ------------------------------------------------------------------------- markdown
+
+
+@route("POST", "/api/markdown/render", write=False)
+def markdown_render(ctx, req):
+    data = req.json()
+    problems = {}
+    if not isinstance(data, dict) or set(data) - {"texts"}:
+        problems["body"] = "must be an object with a single field, texts"
+    texts = data.get("texts") if isinstance(data, dict) else None
+    if not isinstance(texts, list) or not 1 <= len(texts) <= markdown.MAX_TEXTS:
+        problems["texts"] = "must be a list of 1 to %d strings" % markdown.MAX_TEXTS
+    else:
+        for i, t in enumerate(texts):
+            if not isinstance(t, str):
+                problems["texts[%d]" % i] = "must be a string"
+            elif len(t) > markdown.MAX_TEXT:
+                problems["texts[%d]" % i] = "must be at most %d characters" % markdown.MAX_TEXT
+        if not problems and sum(len(t) for t in texts) > markdown.MAX_TOTAL:
+            problems["texts"] = "must be at most %d characters in total" % markdown.MAX_TOTAL
+    if problems:
+        raise ValidationError(problems)
+    return {"items": markdown.render(ctx.conn, texts)}
 
 
 # ---------------------------------------------------------------------------- users

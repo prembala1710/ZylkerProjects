@@ -283,12 +283,13 @@ class WorkflowTests(UiCase):
         expect(dialog.get_by_label("Priority")).to_have_value("critical")
         dialog.get_by_label("New comment").fill("Heads up @bob, this is ready")
         dialog.get_by_role("button", name="Comment").click()
-        expect(dialog.locator(".comment .body")).to_have_text("Heads up @bob, this is ready")
+        expect(dialog.locator(".comment .body")).to_have_text("Heads up @Bob Chen, this is ready")  # Markdown: @bob is drawn as a mention of Bob Chen
+        expect(dialog.locator(".comment .body .md-mention")).to_have_text("@Bob Chen")
         dialog.get_by_label("Hours", exact=True).fill("1.5")
         dialog.get_by_role("button", name="Log time").click()
         expect(dialog).to_contain_text("1.5h logged of 3h estimated")
         dialog.get_by_label("Related task key").fill("INT-1")
-        dialog.get_by_role("button", name="Link").click()
+        dialog.get_by_role("button", name="Link", exact=True).click()
         expect(dialog.locator(".section", has_text="Dependencies").locator(".item", has_text="INT-1")).to_be_visible()
         dialog.get_by_label("Status").select_option("blocked")  # allowed from todo, regardless of links
         expect(dialog.get_by_label("Status")).to_have_value("blocked")
@@ -368,7 +369,8 @@ class SafetyTests(UiCase):
         expect(page.locator(".modal")).to_contain_text(key)
         self.settle(page)
         expect(page.locator(".modal .comment .body")).to_contain_text("<svg onload=window.__pwned=3>")  # literal text
-        expect(page.locator(".modal textarea[aria-label='Description']")).to_have_value("<script>window.__pwned=2</script>")
+        expect(page.locator(".modal .md").first).to_contain_text("<script>window.__pwned=2</script>")  # the description is Markdown now, and raw HTML is just text
+        self.assertEqual(page.locator(".modal a[href^='javascript']").count(), 0)
         self.assertEqual(page.evaluate("typeof window.__pwned"), "undefined")
         self.assertEqual(page.locator(".modal img, .modal svg[onload], .modal iframe, #view iframe").count(), 0)
         page.evaluate("h => location.hash = h", "#/p/WEB/board")
@@ -377,3 +379,359 @@ class SafetyTests(UiCase):
         self.assertEqual(page.evaluate("typeof window.__pwned"), "undefined")
         api(TOKENS["prem"], "DELETE", "/tasks/%s" % key)
         api(TOKENS["prem"], "DELETE", "/projects/XSS?confirm=XSS")
+
+
+class MarkdownTests(UiCase):
+    """Markdown in task descriptions and comments: safe rendering, live task and person chips, the editor, clickable checklists."""
+
+    def new_task(self, description="", title="Markdown test"):
+        status, task = api(TOKENS["prem"], "POST", "/projects/INT/tasks", {"title": title, "description": description})
+        self.assertEqual(status, 201, task)
+        self.addCleanup(lambda: api(TOKENS["prem"], "DELETE", "/tasks/%s" % task["key"]))
+        return task["key"]
+
+    def description(self, key):
+        return api(TOKENS["prem"], "GET", "/tasks/" + key)[1]["description"]
+
+    def dialog(self, user, key):
+        page = self.open(user, "#/t/" + key)
+        dialog = page.locator(".modal")
+        expect(dialog).to_contain_text(key)
+        self.settle(page)
+        return page, dialog
+
+    @staticmethod
+    def eventually(page, check, what="the saved text"):
+        """Wait (up to 5 s) for something the page saves in the background, e.g. a ticked checkbox reaching the server."""
+        for _ in range(50):
+            if check():
+                return
+            page.wait_for_timeout(100)
+        raise AssertionError("timed out waiting for " + what)
+
+    @staticmethod
+    def description_editor(dialog):
+        """The description's editor (the comment box below has one too, so selectors must say which)."""
+        return dialog.locator(".md-editor").first
+
+    def edit_description(self, page, dialog):
+        dialog.get_by_role("button", name="Edit description").or_(dialog.get_by_role("button", name="Add a description")).click()
+        box = dialog.get_by_label("Description")
+        expect(box).to_be_focused()
+        return box
+
+    RICH = ("# Goal\nSee **bold**, *it*, ~~old~~ and `code`.\nNext line APP-2 and APP-99 and UTF-8, ping @carol @nobody.\n\n- [x] done\n- [ ] open\n  - [ ] nested\n\n3. three\n4. four\n\n"
+            "> quoted\n\n| A | B |\n|:--|--:|\n| 1 | 2 |\n\n```js\nlet x = 1;\n```\n\n[docs](https://example.com/x) [bad](javascript:window.__pwned=1) ![pic](https://example.com/p.png) "
+            "<img src=x onerror=window.__pwned=2> <script>window.__pwned=3</script>")
+
+    def test_a_description_is_drawn_as_markdown_with_live_chips_and_nothing_unsafe(self):
+        key = self.new_task(self.RICH)
+        page, dialog = self.dialog("alice", key)
+        md = dialog.locator(".md").first
+        expect(md.locator("h3")).to_have_text("Goal")
+        expect(md.locator("strong").first).to_have_text("bold")
+        expect(md.locator("em")).to_have_text("it")
+        expect(md.locator("s")).to_have_text("old")
+        expect(md.locator("p code").first).to_have_text("code")
+        chip = md.locator(".md-ref")
+        expect(chip).to_have_count(1)  # APP-2 exists; APP-99 and UTF-8 do not and stay text
+        expect(chip).to_contain_text("APP-2")
+        expect(chip).to_contain_text("Push notifications")
+        expect(chip.locator(".dot.todo")).to_have_count(1)
+        self.assertIn("To do", chip.get_attribute("title"))
+        expect(md).to_contain_text("APP-99 and UTF-8")
+        expect(md.locator(".md-mention")).to_have_text("@Carol Diaz")  # @nobody is not a person
+        expect(md).to_contain_text("@nobody")
+        boxes = md.locator("input[type=checkbox]")
+        self.assertEqual([boxes.nth(i).is_checked() for i in range(boxes.count())], [True, False, False])
+        expect(md.locator("ol")).to_have_attribute("start", "3")
+        expect(md.locator("blockquote")).to_have_text("quoted")
+        expect(md.locator("th").first).to_have_css("text-align", "left")
+        expect(md.locator("th").nth(1)).to_have_css("text-align", "right")
+        expect(md.locator(".md-code pre code")).to_have_text("let x = 1;")
+        expect(md.locator(".md-code-bar")).to_contain_text("js")
+        expect(md.locator(".md-code-bar").get_by_role("button", name="Copy")).to_be_visible()
+        link = md.locator("a.md-link")
+        expect(link.first).to_have_attribute("href", "https://example.com/x")
+        expect(link.first).to_have_attribute("target", "_blank")
+        self.assertIn("noopener", link.first.get_attribute("rel"))
+        self.assertEqual(md.locator("a[href^='javascript']").count(), 0)
+        self.assertEqual(dialog.locator("img, script, iframe").count(), 0)  # the image became a link; HTML stayed text
+        expect(md).to_contain_text("<img src=x onerror=window.__pwned=2>")
+        expect(md).to_contain_text("[bad](javascript:window.__pwned=1)")
+        self.assertEqual(page.evaluate("typeof window.__pwned"), "undefined")
+        self.assert_clean_text(page, "markdown description")
+
+    def test_a_task_chip_opens_that_task_and_shows_its_current_status(self):
+        key = self.new_task("Blocked by APP-2 for now")
+        page, dialog = self.dialog("alice", key)
+        dialog.locator(".md-ref", has_text="APP-2").click()
+        expect(page.locator(".modal")).to_contain_text("APP-2")
+        expect(page.locator(".modal .title-input")).to_have_value("Push notifications")
+        # chips are looked up again every time a task is opened, so a status change shows up
+        original = api(TOKENS["prem"], "GET", "/tasks/APP-2")[1]["status"]
+        self.addCleanup(lambda: api(TOKENS["prem"], "PATCH", "/tasks/APP-2", {"status": original}))
+        self.assertEqual(api(TOKENS["prem"], "PATCH", "/tasks/APP-2", {"status": "blocked"})[0], 200)
+        page.keyboard.press("Escape")
+        page.evaluate("h => location.hash = h", "#/t/" + key)
+        expect(page.locator(".modal .md-ref .dot.blocked")).to_have_count(1)
+
+    def test_the_toolbar_and_shortcuts_format_the_selection_and_undo_works(self):
+        key = self.new_task("first")
+        page, dialog = self.dialog("alice", key)
+        box = self.edit_description(page, dialog)
+        ed = self.description_editor(dialog)
+        box.fill("hello world")
+        select = lambda a, b: page.evaluate("([a, b]) => document.activeElement.setSelectionRange(a, b)", [a, b])  # noqa: E731
+        box.focus()
+        select(6, 11)
+        ed.get_by_role("button", name="Bold").click()
+        expect(box).to_have_value("hello **world**")
+        self.assertEqual(page.evaluate("document.activeElement.value.slice(document.activeElement.selectionStart, document.activeElement.selectionEnd)"), "world")  # the word stays selected
+        ed.get_by_role("button", name="Bold").click()  # the same button takes it off again
+        expect(box).to_have_value("hello world")
+        page.keyboard.press("Control+i")
+        expect(box).to_have_value("hello *world*")
+        page.keyboard.press("Control+z")  # the browser's own undo still works
+        expect(box).to_have_value("hello world")
+        page.keyboard.press("Control+e")
+        expect(box).to_have_value("hello `world`")
+        box.fill("alpha\nbeta")
+        box.press("Control+a")
+        ed.get_by_role("button", name="Bullet list").click()
+        expect(box).to_have_value("- alpha\n- beta")
+        ed.get_by_role("button", name="Numbered list").click()
+        expect(box).to_have_value("1. alpha\n2. beta")
+        ed.get_by_role("button", name="Checklist").click()
+        expect(box).to_have_value("- [ ] alpha\n- [ ] beta")
+        ed.get_by_role("button", name="Checklist").click()
+        expect(box).to_have_value("alpha\nbeta")
+        ed.get_by_role("button", name="Quote").click()
+        expect(box).to_have_value("> alpha\n> beta")
+        ed.get_by_role("button", name="Quote").click()
+        ed.get_by_role("button", name="Heading").click()
+        expect(box).to_have_value("## alpha\n## beta")
+        box.fill("see this")
+        box.focus()
+        select(4, 8)
+        ed.get_by_role("button", name="Insert link").click()
+        expect(box).to_have_value("see [this](https://)")
+        self.assertEqual(page.evaluate("document.activeElement.value.slice(document.activeElement.selectionStart, document.activeElement.selectionEnd)"), "https://")  # ready to paste the address
+        box.fill("code here")
+        box.press("Control+a")
+        ed.get_by_role("button", name="Code block").click()
+        expect(box).to_have_value("```\ncode here\n```\n")
+
+    def test_enter_continues_a_list_and_ends_it_on_an_empty_item(self):
+        key = self.new_task("x")
+        page, dialog = self.dialog("alice", key)
+        box = self.edit_description(page, dialog)
+        box.fill("- [ ] one")
+        box.press("End")
+        box.press("Enter")
+        expect(box).to_have_value("- [ ] one\n- [ ] ")
+        page.keyboard.type("two")
+        box.press("Enter")
+        box.press("Enter")  # an empty item ends the list
+        expect(box).to_have_value("- [ ] one\n- [ ] two\n")
+        box.fill("1. a")
+        box.press("End")
+        box.press("Enter")
+        expect(box).to_have_value("1. a\n2. ")
+        box.fill("  - nested")
+        box.press("End")
+        box.press("Enter")
+        expect(box).to_have_value("  - nested\n  - ")
+        box.fill("plain line")
+        box.press("End")
+        box.press("Enter")
+        expect(box).to_have_value("plain line\n")  # nothing special outside a list
+        box.fill("- middle of line")
+        box.press("Home")
+        box.press("ArrowRight")
+        box.press("ArrowRight")
+        box.press("Enter")
+        expect(box).to_have_value("- \nmiddle of line")  # only at the end of a line
+
+    def test_preview_shows_the_real_rendering_and_saving_keeps_exactly_what_was_typed(self):
+        key = self.new_task("old text")
+        page, dialog = self.dialog("alice", key)
+        box = self.edit_description(page, dialog)
+        text = "## Plan\n- [ ] ship **it** with APP-2, thanks @bob"
+        box.fill(text)
+        ed = self.description_editor(dialog)
+        ed.get_by_role("button", name="Preview").click()
+        preview = ed.locator(".md-preview")
+        expect(preview.locator("p > strong")).to_have_text("it")
+        expect(preview.locator(".md-ref")).to_contain_text("Push notifications")
+        expect(preview.locator(".md-mention")).to_have_text("@Bob Chen")
+        expect(box).to_be_hidden()
+        expect(ed.get_by_role("button", name="Bold")).to_be_disabled()
+        ed.get_by_role("button", name="Write").click()
+        expect(box).to_be_focused()
+        expect(box).to_have_value(text)
+        dialog.get_by_role("button", name="Save description").click()
+        expect(dialog.locator(".md .md-ref")).to_be_visible()
+        self.assertEqual(self.description(key), text)
+        expect(dialog.get_by_role("button", name="Edit description")).to_be_visible()
+
+    def test_cancel_discards_and_a_draft_survives_changes_elsewhere_in_the_dialog(self):
+        key = self.new_task("keep me")
+        page, dialog = self.dialog("alice", key)
+        box = self.edit_description(page, dialog)
+        box.fill("keep me and a draft")
+        dialog.get_by_label("Priority").select_option("high")  # saves and redraws the dialog
+        expect(dialog.get_by_label("Priority")).to_have_value("high")
+        expect(dialog.get_by_label("Description")).to_have_value("keep me and a draft")  # still editing, text intact
+        dialog.get_by_role("button", name="Cancel").click()
+        expect(dialog.locator(".md")).to_have_text("keep me")
+        self.assertEqual(self.description(key), "keep me")
+        box = self.edit_description(page, dialog)
+        box.fill("keep me and ctrl-enter")
+        box.press("Control+Enter")
+        expect(dialog.locator(".md")).to_have_text("keep me and ctrl-enter")
+        self.assertEqual(self.description(key), "keep me and ctrl-enter")
+
+    def test_at_suggests_people_and_enter_picks_without_posting(self):
+        key = self.new_task("x")
+        page, dialog = self.dialog("alice", key)
+        box = dialog.get_by_label("New comment")
+        box.click()
+        page.keyboard.type("ping @ca")
+        options = dialog.locator("[role=option]")
+        expect(options).to_have_count(1)
+        expect(options).to_contain_text("Carol Diaz")
+        expect(box).to_have_attribute("aria-expanded", "true")
+        page.keyboard.press("Enter")  # picks the person: does not post, does not add a newline
+        expect(box).to_have_value("ping @carol ")
+        expect(dialog.locator("[role=option]")).to_have_count(0)
+        expect(dialog.locator(".comment")).to_have_count(0)
+        page.keyboard.type("and @d")  # matches a word of the display name too
+        expect(dialog.locator("[role=option]", has_text="Dave Okafor")).to_be_visible()
+        page.keyboard.press("Escape")  # closes the list, not the dialog
+        expect(dialog.locator("[role=option]")).to_have_count(0)
+        expect(page.locator(".modal")).to_be_visible()
+        page.keyboard.type("x")
+        box.fill("")
+        page.keyboard.type("@")
+        self.assertGreaterEqual(dialog.locator("[role=option]").count(), 3)
+        page.keyboard.press("ArrowDown")
+        expect(dialog.locator("[role=option][aria-selected=true]")).to_have_count(1)
+        dialog.locator("[role=option]").nth(1).click()  # the mouse works too
+        self.assertRegex(box.input_value(), r"^@[a-z.]+ $")
+        box.fill("write to me@ca")  # an e-mail address is not a mention
+        expect(dialog.locator("[role=option]")).to_have_count(0)
+
+    def test_comments_are_markdown_ctrl_enter_posts_and_the_edit_dialog_has_the_editor(self):
+        key = self.new_task("x")
+        page, dialog = self.dialog("alice", key)
+        box = dialog.get_by_label("New comment")
+        box.fill("**Heads up** @bob: see APP-2\n\n- [ ] first\n- [ ] second")
+        dialog.get_by_role("button", name="Preview").click()
+        expect(dialog.locator(".md-preview p > strong")).to_have_text("Heads up")
+        dialog.get_by_role("button", name="Write").click()
+        box.press("Control+Enter")
+        comment = dialog.locator(".comment .body")
+        expect(comment.locator("p > strong")).to_have_text("Heads up")
+        expect(comment.locator(".md-mention")).to_have_text("@Bob Chen")
+        expect(comment.locator(".md-ref")).to_contain_text("APP-2")
+        expect(box).to_have_value("")  # the composer is empty again
+        self.assertEqual(api(TOKENS["alice"], "GET", "/tasks/%s/comments" % key)[1]["items"][0]["body"], "**Heads up** @bob: see APP-2\n\n- [ ] first\n- [ ] second")
+        # the author can tick the checklist in place; someone else's comment is read-only
+        comment.locator("input[type=checkbox]").nth(1).check()
+        stored = lambda: api(TOKENS["alice"], "GET", "/tasks/%s/comments" % key)[1]["items"][0]["body"]  # noqa: E731
+        self.eventually(page, lambda: stored().endswith("- [x] second"))
+        self.assertEqual(stored(), "**Heads up** @bob: see APP-2\n\n- [ ] first\n- [x] second")
+        expect(comment.locator("input[type=checkbox]").nth(1)).to_be_checked()
+        other_page, other = self.dialog("prem", key)
+        expect(other.locator(".comment .body input[type=checkbox]").first).to_be_disabled()
+        dialog.get_by_role("button", name="Edit", exact=True).click()
+        edit = page.locator(".modal").last
+        expect(edit.get_by_label("Edit comment")).to_have_value("**Heads up** @bob: see APP-2\n\n- [ ] first\n- [x] second")
+        expect(edit.get_by_role("button", name="Bold")).to_be_visible()
+        edit.get_by_label("Edit comment").fill("edited *text*")
+        edit.get_by_role("button", name="Save").click()
+        expect(dialog.locator(".comment .body em")).to_have_text("text")
+
+    def test_ticking_a_checklist_item_edits_only_that_line(self):
+        source = "Plan:\n\n- [ ] one\n- [x] two\n  - [ ] three\n\ntrailing *text* with APP-2"
+        key = self.new_task(source)
+        page, dialog = self.dialog("alice", key)
+        boxes = dialog.locator(".md input[type=checkbox]")
+        self.assertEqual(boxes.count(), 3)
+        boxes.nth(2).check()
+        self.eventually(page, lambda: self.description(key).endswith("  - [x] three\n\ntrailing *text* with APP-2"))
+        self.assertEqual(self.description(key), "Plan:\n\n- [ ] one\n- [x] two\n  - [x] three\n\ntrailing *text* with APP-2")
+        expect(dialog.locator(".md input[type=checkbox]").nth(2)).to_be_checked()  # the dialog was redrawn from the saved text
+        dialog.locator(".md input[type=checkbox]").nth(1).uncheck()
+        self.eventually(page, lambda: "- [ ] two" in self.description(key))
+        self.assertEqual(self.description(key), "Plan:\n\n- [ ] one\n- [ ] two\n  - [x] three\n\ntrailing *text* with APP-2")
+        expect(dialog.locator(".md input[type=checkbox]").nth(1)).not_to_be_checked()
+
+    def test_a_checklist_that_changed_underneath_you_is_not_overwritten(self):
+        key = self.new_task("- [ ] one\n- [ ] two")
+        page, dialog = self.dialog("alice", key)
+        self.assertEqual(api(TOKENS["prem"], "PATCH", "/tasks/" + key, {"description": "Rewritten by someone else, no list any more"})[0], 200)
+        dialog.locator(".md input[type=checkbox]").first.check()
+        expect(page.locator(".toast.error")).to_contain_text("changed meanwhile")
+        expect(dialog.locator(".md")).to_contain_text("Rewritten by someone else")  # the latest text is shown
+        self.assertEqual(self.description(key), "Rewritten by someone else, no list any more")
+
+    def test_readers_cannot_edit_or_tick_anything(self):
+        key = self.new_task("- [ ] one\n\nSome **text**")
+        page, dialog = self.dialog("erin", key)
+        expect(dialog.locator(".md strong")).to_have_text("text")
+        expect(dialog.locator(".md input[type=checkbox]")).to_be_disabled()
+        expect(dialog.get_by_role("button", name="Edit description")).to_have_count(0)
+        expect(dialog.get_by_label("New comment")).to_have_count(0)
+        empty = self.new_task("", title="No description")
+        page, dialog = self.dialog("erin", empty)
+        expect(dialog.locator("p.muted", has_text="No description")).to_be_visible()
+        expect(dialog.get_by_role("button", name="Add a description")).to_have_count(0)
+
+    def test_an_empty_description_invites_one_and_the_new_task_dialog_has_the_editor(self):
+        key = self.new_task("")
+        page, dialog = self.dialog("alice", key)
+        box = self.edit_description(page, dialog)
+        box.fill("first words")
+        dialog.get_by_role("button", name="Save description").click()
+        expect(dialog.locator(".md")).to_have_text("first words")
+        page.keyboard.press("Escape")
+        page.evaluate("location.hash = '#/p/INT/board'")
+        self.settle(page)
+        page.get_by_role("button", name="+ New task").click()
+        create = page.locator(".modal")
+        create.get_by_label("Title").fill("Created with markdown")
+        create.get_by_label("Description").fill("a **bold** start")
+        create.get_by_role("button", name="Preview").click()
+        expect(create.locator(".md-preview strong")).to_have_text("bold")
+        create.get_by_role("button", name="Create task").click()
+        expect(page.locator(".toast.ok")).to_contain_text("created")
+        match = re.search(r"(INT-\d+) created", page.locator(".toast.ok").first.inner_text())
+        self.addCleanup(lambda: api(TOKENS["prem"], "DELETE", "/tasks/" + match.group(1)))
+        self.assertEqual(self.description(match.group(1)), "a **bold** start")
+
+    def test_the_markdown_help_lists_the_syntax(self):
+        key = self.new_task("x")
+        page, dialog = self.dialog("alice", key)
+        self.edit_description(page, dialog)
+        ed = self.description_editor(dialog)
+        ed.get_by_role("button", name="Markdown help").click()
+        for syntax in ("**bold**", "- [ ] todo", "WEB-12", "@username"):
+            expect(ed.locator(".md-guide")).to_contain_text(syntax)
+        expect(ed.get_by_role("button", name="Markdown help")).to_have_attribute("aria-expanded", "true")
+
+    def test_long_code_wide_tables_and_long_urls_fit_a_phone(self):
+        long_line = "x" * 300
+        table = "| " + " | ".join("column%d" % i for i in range(12)) + " |\n|" + "---|" * 12 + "\n| " + " | ".join("value%d" % i for i in range(12)) + " |"
+        key = self.new_task("```\n%s\n```\n\n%s\n\nhttps://example.com/%s\n\n- [ ] item with a very long unbroken word %s" % (long_line, table, "a/" * 150, "y" * 200))
+        page = self.open("alice", viewport={"width": 390, "height": 800})
+        page.evaluate("h => location.hash = h", "#/t/" + key)
+        expect(page.locator(".modal .md-code")).to_be_visible()
+        self.settle(page)
+        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth - window.innerWidth"), 1)
+        modal = page.locator(".modal")
+        self.assertLessEqual(modal.evaluate("e => e.scrollWidth - e.clientWidth"), 1)
+        self.edit_description(page, modal)
+        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth - window.innerWidth"), 1)
+        self.assertLessEqual(modal.evaluate("e => e.scrollWidth - e.clientWidth"), 1)

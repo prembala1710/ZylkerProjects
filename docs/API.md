@@ -29,6 +29,20 @@ Tasks are addressed by key (`WEB-12`), projects by key (`WEB`), users by numeric
 | `GET /api/health` | public | `{"status": "ok", "version": ...}` - for load balancers |
 | `GET /api/meta` | viewer | Enumerations, the workflow transition map, server `today` and timezone |
 | `GET /api/me` | viewer | The authenticated user |
+| `POST /api/markdown/render` | viewer | `{texts: [string, ...]}` (1-50 texts, each up to 50,000 characters, 200,000 in all). Returns `{items: [{blocks}]}`: each text as a block tree the UI draws without parsing markup, with `WEB-12` resolved to the task's real title and status and `@name` to an active user (anything that does not resolve stays text). Changes nothing and takes no write lock. See *Markdown* below |
+
+## Markdown
+
+Task descriptions and comments are written in Markdown and drawn from the tree `POST /api/markdown/render` returns. The stored text is always
+the source you typed, so the API, CSV export and Cliq messages keep seeing plain text.
+
+Supported: paragraphs (a single newline is a line break), `#` headings, `**bold**`, `*italic*` / `_italic_`, `~~strike~~`, `` `code` ``, fenced
+code blocks, `[links](https://...)` and bare URLs, `>` quotes, bullet, numbered and `- [ ]` task lists (nested), tables, `---` rules and
+backslash escapes. Only `http(s)` links are made; images are shown as links; raw HTML is shown as text. Nesting of quotes and lists stops at five levels.
+
+Blocks: `p`, `h` (`level` 1-6), `quote`, `ul` / `ol` (`ol` also has `start`; `items`: `{blocks, task, line}`; `task` is `null`, `false` or `true` and `line` is the zero-based line of the item
+in the text with line endings normalised to `\n`), `table` (`align`, `head`, `rows`), `code` (`lang`, `text`), `hr`. Inline nodes: `text`, `code`, `b`, `i`, `s`,
+`a`, `br`, `ref` (`key`, `title`, `status`) and `mention` (`username`, `name`).
 
 ## Users
 

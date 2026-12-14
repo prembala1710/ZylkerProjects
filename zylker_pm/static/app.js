@@ -826,8 +826,10 @@ function openCreateTask(project, defaults = {}) {
     priority: h('select', { value: 'medium' }, optionList(state.meta.priorities.map((p) => [p, PRIORITY_LABEL[p]]))),
     assignee: h('select', {}, optionList(userPairs(project.members, 'Unassigned'))),
     due_date: h('input', { type: 'date' }), start_date: h('input', { type: 'date' }), estimate_hours: h('input', { type: 'number', min: 0, step: '0.25', placeholder: 'hours' }),
-    labels: h('input', { type: 'text', placeholder: 'comma separated, e.g. frontend, bug' }), description: h('textarea', {}),
+    labels: h('input', { type: 'text', placeholder: 'comma separated, e.g. frontend, bug' }),
   };
+  const descEditor = mdEditor({ label: 'Description', rows: 5, maxLength: 20000, placeholder: 'Optional. Markdown works: **bold**, lists, `code`, task keys and @name' });
+  f.description = descEditor.textarea;
   const create = h('button', { class: 'btn primary', onclick: () => guarded(create, async () => {
     const body = { title: f.title.value, type: f.type.value, priority: f.priority.value, description: f.description.value, ...defaults };
     if (f.assignee.value) body.assignee = f.assignee.value;
@@ -840,7 +842,7 @@ function openCreateTask(project, defaults = {}) {
   }) }, 'Create task');
   const m = openModal({ title: `New task in ${project.key}`, content: h('div', { class: 'stack' }, field('Title', f.title),
     h('div', { class: 'form-grid' }, field('Type', f.type), field('Priority', f.priority), field('Assignee', f.assignee), field('Start date', f.start_date), field('Due date', f.due_date), field('Estimate (hours)', f.estimate_hours)),
-    field('Labels', f.labels), field('Description', f.description)), footer: [h('button', { class: 'btn', onclick: () => m.close() }, 'Cancel'), create] });
+    field('Labels', f.labels), h('div', { class: 'md-field' }, h('span', { text: 'Description' }), descEditor.node)), footer: [h('button', { class: 'btn', onclick: () => m.close() }, 'Cancel'), create] });
 }
 function openCreateProject() {
   const f = {
@@ -861,6 +863,279 @@ function openCreateProject() {
     footer: [h('button', { class: 'btn', onclick: () => m.close() }, 'Cancel'), create] });
 }
 
+/* ============================== markdown ============================== */
+// Task descriptions and comments are Markdown. The server parses it (POST /api/markdown/render) into a block tree with task
+// references and @mentions already looked up; this file builds elements from the tree, so text can never become markup.
+const mdCache = new Map(); // source text -> blocks; cleared whenever a task is reloaded so status chips never go stale
+let mdQueue = [];
+const MD_BATCH_CHARS = 150000;
+async function mdFetch(texts) {
+  const missing = [...new Set(texts)].filter((t) => t.trim() && !mdCache.has(t));
+  for (let i = 0; i < missing.length;) {
+    const chunk = [];
+    let size = 0;
+    while (i < missing.length && chunk.length < 50 && (size + missing[i].length <= MD_BATCH_CHARS || !chunk.length)) { size += missing[i].length; chunk.push(missing[i++]); }
+    const res = await api('/markdown/render', { method: 'POST', body: { texts: chunk } });
+    chunk.forEach((t, k) => mdCache.set(t, res.items[k].blocks));
+  }
+  return texts.map((t) => mdCache.get(t) || []);
+}
+const mdPlain = (nodes) => nodes.map((n) => (n.t === 'text' ? n.s : n.t === 'code' ? n.s : n.t === 'ref' ? n.key : n.t === 'mention' ? '@' + n.name : n.c ? mdPlain(n.c) : n.t === 'br' ? ' ' : '')).join('');
+const mdBlockText = (blocks) => (blocks.length && blocks[0].c ? mdPlain(blocks[0].c) : '');
+
+function mdInline(nodes, opts) {
+  return nodes.map((n) => {
+    switch (n.t) {
+      case 'text': return n.s;
+      case 'br': return h('br');
+      case 'code': return h('code', { text: n.s });
+      case 'b': return h('strong', {}, mdInline(n.c, opts));
+      case 'i': return h('em', {}, mdInline(n.c, opts));
+      case 's': return h('s', {}, mdInline(n.c, opts));
+      case 'a': return h('a', { href: n.href, target: '_blank', rel: 'noopener noreferrer nofollow', class: 'md-link' }, mdInline(n.c, opts));
+      case 'ref': return h('a', { class: 'md-ref', href: '#/t/' + n.key, title: `${n.key}: ${n.title} (${STATUS_LABEL[n.status] || n.status})`,
+        onclick: (e) => { if (opts.openTask) { e.preventDefault(); opts.openTask(n.key); } } },
+      h('span', { class: 'dot ' + n.status, 'aria-hidden': 'true' }), h('strong', { text: n.key }), ' ', h('span', { class: 'md-ref-title', text: n.title }));
+      case 'mention': return h('span', { class: 'md-mention' + (state.me && n.username === state.me.username ? ' me' : ''), title: `${n.name} (@${n.username})`, text: '@' + n.name });
+      default: return null;
+    }
+  });
+}
+function mdBlocks(blocks, opts) {
+  return blocks.map((b) => {
+    switch (b.t) {
+      case 'p': return h('p', {}, mdInline(b.c, opts));
+      case 'h': return h('h' + Math.min(6, b.level + 2), { class: 'md-h md-h' + b.level }, mdInline(b.c, opts));
+      case 'quote': return h('blockquote', {}, mdBlocks(b.blocks, opts));
+      case 'hr': return h('hr');
+      case 'ul': case 'ol': return h(b.t, { start: b.t === 'ol' && b.start !== 1 ? b.start : null }, b.items.map((item) => h('li', { class: item.task === null ? null : 'md-task' },
+        item.task === null ? null : h('input', { type: 'checkbox', checked: item.task, disabled: !opts.onToggle, 'aria-label': (item.task ? 'Done: ' : 'To do: ') + mdBlockText(item.blocks),
+          onchange: (e) => opts.onToggle(item.line, e.target.checked, e.target) }),
+        h('div', { class: 'md-li' }, mdBlocks(item.blocks, opts)))));
+      case 'table': return h('div', { class: 'md-table' }, h('table', { class: 'table' },
+        h('thead', {}, h('tr', {}, b.head.map((c, i) => h('th', { style: b.align[i] ? { textAlign: b.align[i] } : null }, mdInline(c, opts))))),
+        h('tbody', {}, b.rows.map((r) => h('tr', {}, r.map((c, i) => h('td', { style: b.align[i] ? { textAlign: b.align[i] } : null }, mdInline(c, opts))))))));
+      case 'code': return h('div', { class: 'md-code' }, h('div', { class: 'md-code-bar' }, h('span', { class: 'small muted', text: b.lang || 'code' }), h('span', { class: 'spacer' }),
+        h('button', { type: 'button', class: 'btn ghost small', onclick: async () => { try { await navigator.clipboard.writeText(b.text); toast('Copied', 'ok'); } catch (e) { toast('Copy is not available here', 'error'); } } }, 'Copy')),
+      h('pre', { tabindex: '0' }, h('code', { text: b.text })));
+      default: return null;
+    }
+  });
+}
+// A rendered view of `text`. It shows the raw text at once and swaps in the rendered version when the (batched) answer arrives.
+function mdView(text, opts = {}) {
+  const box = h('div', { class: 'md' + (opts.compact ? ' compact' : '') });
+  if (!text.trim()) return box;
+  const cached = mdCache.get(text);
+  if (cached) { put(box, mdBlocks(cached, opts)); return box; }
+  box.classList.add('md-pending');
+  box.textContent = text;
+  mdQueue.push({ box, text, opts });
+  if (mdQueue.length === 1) queueMicrotask(async () => {
+    const batch = mdQueue;
+    mdQueue = [];
+    try {
+      const trees = await mdFetch(batch.map((x) => x.text));
+      batch.forEach((x, i) => { clear(x.box); x.box.classList.remove('md-pending'); put(x.box, mdBlocks(trees[i], x.opts)); });
+    } catch (e) { /* the raw text stays: still readable */ }
+  });
+  return box;
+}
+// Tick or untick the task-list item that starts on source line `line`. Returns the new text, or null if that line is no longer a task item.
+function mdToggleLine(source, line, checked) {
+  const lines = source.replace(/\r\n?/g, '\n').split('\n');
+  const re = /^((?:\s*>)*\s*(?:[-*+]|\d+[.)])\s+\[)[ xX](\])/;
+  if (line >= lines.length || !re.test(lines[line])) return null;
+  lines[line] = lines[line].replace(re, `$1${checked ? 'x' : ' '}$2`);
+  return lines.join('\n');
+}
+
+// ---- the editor: Write / Preview, a toolbar, shortcuts, list continuation and @mention suggestions
+const MD_GUIDE = [['**bold**', 'Bold'], ['*italic*', 'Italic'], ['~~gone~~', 'Strike-through'], ['`code`', 'Inline code'], ['[text](https://\u2026)', 'Link'], ['- item', 'Bullet list'], ['1. item', 'Numbered list'],
+  ['- [ ] todo', 'Checklist (tick it later without editing)'], ['> quote', 'Quote'], ['## Heading', 'Heading'], ['```  \u2026  ```', 'Code block'], ['WEB-12', 'Link to a task (shows its title and status)'], ['@username', 'Mention a person']];
+let mdEditorSeq = 0;
+function mdEditor({ value = '', label, placeholder = '', rows = 6, maxLength = 20000, onInput, onSubmit, submitHint }) {
+  const id = 'mde' + ++mdEditorSeq;
+  const ta = h('textarea', { 'aria-label': label, placeholder, rows, maxlength: maxLength, value, spellcheck: 'true', role: 'combobox', 'aria-autocomplete': 'list', 'aria-expanded': 'false', 'aria-controls': id + '-list' });
+  const suggest = h('div', { class: 'md-suggest hidden', role: 'listbox', id: id + '-list', 'aria-label': 'People to mention' });
+  const preview = h('div', { class: 'md-preview hidden', 'aria-live': 'polite' });
+  const counter = h('span', { class: 'small muted' });
+  const guide = h('div', { class: 'md-guide hidden' }, h('table', { class: 'table' }, h('tbody', {}, MD_GUIDE.map(([syntax, what]) => h('tr', {}, h('td', {}, h('code', { text: syntax })), h('td', { class: 'small', text: what }))))));
+  let mode = 'write';
+
+  // -- editing helpers. execCommand keeps the browser's undo history; setRangeText is the fallback.
+  function replaceRange(start, end, text, selStart, selEnd) {
+    ta.focus();
+    ta.setSelectionRange(start, end);
+    let ok = false;
+    try { ok = text === '' ? document.execCommand('delete') : document.execCommand('insertText', false, text); } catch (e) { ok = false; }
+    if (!ok || ta.value.length > maxLength + 1) { ta.setRangeText(text, start, end, 'end'); ta.dispatchEvent(new Event('input', { bubbles: true })); }
+    ta.setSelectionRange(selStart, selEnd);
+  }
+  function wrap(before, after, sample) {
+    const v = ta.value;
+    const s = ta.selectionStart;
+    const e = ta.selectionEnd;
+    const sel = v.slice(s, e);
+    if (v.slice(s - before.length, s) === before && v.slice(e, e + after.length) === after && (before !== '*' || v[s - 2] !== '*')) { replaceRange(s - before.length, e + after.length, sel, s - before.length, s - before.length + sel.length); return; }
+    if (sel.length >= before.length + after.length && sel.startsWith(before) && sel.endsWith(after)) { const inner = sel.slice(before.length, sel.length - after.length); replaceRange(s, e, inner, s, s + inner.length); return; }
+    const text = sel || sample;
+    replaceRange(s, e, before + text + after, s + before.length, s + before.length + text.length);
+  }
+  function link() {
+    const s = ta.selectionStart;
+    const e = ta.selectionEnd;
+    const sel = ta.value.slice(s, e);
+    if (/^https?:\/\/\S+$/.test(sel)) { replaceRange(s, e, `[link text](${sel})`, s + 1, s + 10); return; }
+    const text = sel || 'link text';
+    replaceRange(s, e, `[${text}](https://)`, s + text.length + 3, s + text.length + 11);
+  }
+  const STRIP = /^(\s*)(?:[-*+]\s+\[[ xX]\]\s+|[-*+]\s+|\d+[.)]\s+|>\s?|#{1,6}\s+)/;
+  const HAS = { ul: /^\s*[-*+]\s+(?!\[[ xX]\])/, task: /^\s*[-*+]\s+\[[ xX]\]\s/, ol: /^\s*\d+[.)]\s/, quote: /^\s*>/, h: /^\s*#{1,6}\s/ };
+  function prefixLines(kind) {
+    const v = ta.value;
+    const s = ta.selectionStart;
+    let e = ta.selectionEnd;
+    if (e > s && v[e - 1] === '\n') e -= 1;
+    const from = v.lastIndexOf('\n', s - 1) + 1;
+    let to = v.indexOf('\n', e);
+    if (to < 0) to = v.length;
+    const lines = v.slice(from, to).split('\n');
+    const filled = lines.filter((l) => l.trim());
+    const remove = filled.length > 0 && filled.every((l) => HAS[kind].test(l));
+    let n = 0;
+    const out = lines.map((l) => {
+      if (!l.trim()) return l;
+      const indent = l.match(/^\s*/)[0];
+      const bare = l.replace(STRIP, '$1'); // the existing marker removed, the indent kept
+      if (remove) return bare;
+      n += 1;
+      const marker = kind === 'ul' ? '- ' : kind === 'task' ? '- [ ] ' : kind === 'ol' ? n + '. ' : kind === 'quote' ? '> ' : '## ';
+      return indent + marker + bare.slice(indent.length);
+    });
+    const text = out.join('\n');
+    replaceRange(from, to, text, from, from + text.length);
+  }
+  function codeBlock() {
+    const s = ta.selectionStart;
+    const e = ta.selectionEnd;
+    const sel = ta.value.slice(s, e);
+    const lead = s > 0 && ta.value[s - 1] !== '\n' ? '\n' : '';
+    const text = sel || 'code';
+    replaceRange(s, e, `${lead}\`\`\`\n${text}\n\`\`\`\n`, s + lead.length + 4, s + lead.length + 4 + text.length);
+  }
+  const TOOLS = [
+    ['B', 'Bold', 'Ctrl+B', () => wrap('**', '**', 'bold text'), 'md-b'], ['I', 'Italic', 'Ctrl+I', () => wrap('*', '*', 'italic text'), 'md-i'], ['S', 'Strike-through', null, () => wrap('~~', '~~', 'text'), 'md-s'],
+    ['</>', 'Code', 'Ctrl+E', () => wrap('`', '`', 'code'), null], ['Link', 'Insert link', 'Ctrl+K', link, null], ['\u2022', 'Bullet list', null, () => prefixLines('ul'), null], ['1.', 'Numbered list', null, () => prefixLines('ol'), null],
+    ['\u2611', 'Checklist', null, () => prefixLines('task'), null], ['\u275D', 'Quote', null, () => prefixLines('quote'), null], ['H', 'Heading', null, () => prefixLines('h'), null], ['{ }', 'Code block', null, codeBlock, null],
+  ];
+  const toolbar = h('div', { class: 'md-toolbar', role: 'toolbar', 'aria-label': 'Formatting' }, TOOLS.map(([glyph, name, key, run, cls]) => h('button', { type: 'button', class: 'md-tool ' + (cls || ''), 'aria-label': name, title: key ? `${name} (${key})` : name,
+    onmousedown: (e) => e.preventDefault(), onclick: () => { run(); fire(); } }, glyph)));
+
+  // -- @mention suggestions
+  let sIndex = 0;
+  let sItems = [];
+  let sStart = 0;
+  const closeSuggest = () => { sItems = []; clear(suggest); suggest.classList.add('hidden'); ta.setAttribute('aria-expanded', 'false'); ta.removeAttribute('aria-activedescendant'); };
+  function pick(i) {
+    const u = sItems[i];
+    if (!u) return;
+    const caret = ta.selectionStart;
+    closeSuggest();
+    replaceRange(sStart, caret, `@${u.username} `, sStart + u.username.length + 2, sStart + u.username.length + 2);
+    fire();
+  }
+  function updateSuggest() {
+    const m = /(^|[\s(])@([A-Za-z0-9._-]{0,32})$/.exec(ta.value.slice(0, ta.selectionStart));
+    if (!m || mode !== 'write') { closeSuggest(); return; }
+    const q = m[2].toLowerCase();
+    sStart = ta.selectionStart - m[2].length - 1;
+    sItems = state.users.filter((u) => u.active !== false && (!q || u.username.toLowerCase().startsWith(q) || u.display_name.toLowerCase().split(/\s+/).some((w) => w.startsWith(q)))).slice(0, 6);
+    if (!sItems.length) { closeSuggest(); return; }
+    sIndex = Math.min(sIndex, sItems.length - 1);
+    clear(suggest);
+    sItems.forEach((u, i) => suggest.append(h('div', { role: 'option', id: `${id}-o${i}`, class: 'md-suggest-item' + (i === sIndex ? ' active' : ''), 'aria-selected': String(i === sIndex), onmousedown: (e) => { e.preventDefault(); pick(i); } },
+      avatar(u), h('strong', { text: u.display_name }), h('span', { class: 'small muted', text: '@' + u.username }))));
+    suggest.classList.remove('hidden');
+    ta.setAttribute('aria-expanded', 'true');
+    ta.setAttribute('aria-activedescendant', `${id}-o${sIndex}`);
+  }
+
+  function fire() { updateCounter(); updateSuggest(); if (onInput) onInput(ta.value); }
+  function updateCounter() { counter.textContent = ta.value.length > maxLength * 0.8 ? `${ta.value.length.toLocaleString()} / ${maxLength.toLocaleString()}` : ''; }
+
+  ta.addEventListener('input', fire);
+  ta.addEventListener('click', updateSuggest);
+  ta.addEventListener('blur', () => setTimeout(closeSuggest, 120));
+  ta.addEventListener('keydown', (e) => {
+    const mod = e.ctrlKey || e.metaKey;
+    if (sItems.length && !suggest.classList.contains('hidden')) {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); sIndex = (sIndex + (e.key === 'ArrowDown' ? 1 : sItems.length - 1)) % sItems.length; updateSuggest(); return; }
+      if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); pick(sIndex); return; }
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeSuggest(); return; }
+    }
+    if (mod && e.key === 'Enter' && onSubmit) { e.preventDefault(); onSubmit(); return; }
+    if (mod && !e.shiftKey && !e.altKey) {
+      const k = e.key.toLowerCase();
+      const hit = { b: 0, i: 1, e: 3, k: 4 }[k];
+      if (hit !== undefined) { e.preventDefault(); TOOLS[hit][3](); fire(); return; }
+    }
+    if (e.key === 'Enter' && !e.shiftKey && !mod && !e.altKey && ta.selectionStart === ta.selectionEnd) continueList(e);
+  });
+  // Enter at the end of a list item starts the next item; Enter on an empty item ends the list.
+  function continueList(e) {
+    const v = ta.value;
+    const s = ta.selectionStart;
+    const from = v.lastIndexOf('\n', s - 1) + 1;
+    let to = v.indexOf('\n', s);
+    if (to < 0) to = v.length;
+    if (v.slice(s, to).trim()) return;
+    const m = /^(\s*)([-*+]|\d+[.)])(\s+)(\[[ xX]\]\s+)?(.*)$/.exec(v.slice(from, s));
+    if (!m) return;
+    e.preventDefault();
+    if (!m[5].trim()) { replaceRange(from, s, '', from, from); fire(); return; }
+    const marker = /\d/.test(m[2]) ? `${parseInt(m[2], 10) + 1}${m[2].slice(-1)}` : m[2];
+    const text = `\n${m[1]}${marker}${m[3]}${m[4] ? '[ ] ' : ''}`;
+    replaceRange(s, s, text, s + text.length, s + text.length);
+    fire();
+  }
+
+  // -- Write / Preview
+  const writeTab = h('button', { type: 'button', class: 'md-tab', 'aria-pressed': 'true', onclick: () => show('write') }, 'Write');
+  const previewTab = h('button', { type: 'button', class: 'md-tab', 'aria-pressed': 'false', onclick: () => show('preview') }, 'Preview');
+  const helpBtn = h('button', { type: 'button', class: 'btn ghost small', 'aria-expanded': 'false', onclick: () => { const open = guide.classList.toggle('hidden'); helpBtn.setAttribute('aria-expanded', String(!open)); } }, 'Markdown help');
+  let previewSeq = 0;
+  async function show(next) {
+    mode = next;
+    writeTab.setAttribute('aria-pressed', String(next === 'write'));
+    previewTab.setAttribute('aria-pressed', String(next === 'preview'));
+    wrapper.classList.toggle('previewing', next === 'preview');
+    toolbar.classList.toggle('disabled', next === 'preview');
+    for (const b of toolbar.children) b.disabled = next === 'preview';
+    preview.classList.toggle('hidden', next !== 'preview');
+    ta.classList.toggle('hidden', next === 'preview');
+    closeSuggest();
+    if (next === 'write') { ta.focus(); return; }
+    const mine = ++previewSeq;
+    const text = ta.value;
+    clear(preview);
+    if (!text.trim()) { preview.append(h('p', { class: 'muted small', text: 'Nothing to preview yet.' })); return; }
+    preview.append(h('p', { class: 'muted small', text: 'Rendering\u2026' }));
+    try {
+      const [blocks] = await mdFetch([text]);
+      if (mine !== previewSeq) return;
+      clear(preview);
+      put(preview, h('div', { class: 'md' }, mdBlocks(blocks, {})));
+    } catch (err) { if (mine === previewSeq) { clear(preview); preview.append(h('p', { class: 'error-text', text: err.message })); } }
+  }
+  const wrapper = h('div', { class: 'md-editor' },
+    h('div', { class: 'md-editor-head' }, h('div', { class: 'md-tabs', role: 'group', 'aria-label': 'Editor mode' }, writeTab, previewTab), toolbar, h('span', { class: 'spacer' }), helpBtn),
+    guide, h('div', { class: 'md-editor-body' }, ta, preview, suggest),
+    h('div', { class: 'row small' }, h('span', { class: 'muted', text: submitHint || '' }), h('span', { class: 'spacer' }), counter));
+  updateCounter();
+  return { node: wrapper, textarea: ta, value: () => ta.value, focus: () => ta.focus() };
+}
+
 /* ============================== task dialog ============================== */
 async function openTaskFromAnywhere(key) { location.hash = '#/t/' + key; }
 
@@ -872,7 +1147,7 @@ async function openTask(key) {
   const editable = canWrite(project);
   let dirty = false, comments = [], time = [], acts = [];
   // Typed-but-unsent text survives the re-render that follows every saved field change.
-  const drafts = { description: null, comment: '', subtask: '', depKey: '', depDir: 'blocked_by', hours: '', day: state.today, note: '' };
+  const drafts = { description: null, editingDesc: false, focusDesc: false, comment: '', subtask: '', depKey: '', depDir: 'blocked_by', hours: '', day: state.today, note: '' };
   const track = (name) => (e) => { drafts[name] = e.target.value; };
   const body = h('div');
   const handle = openModal({ title: null, content: body, onClose: () => { if (dirty) route(); } });
@@ -884,6 +1159,7 @@ async function openTask(key) {
     const fresh = await Promise.all([api('/tasks/' + key), api(`/tasks/${key}/comments`).then((r) => r.items), api(`/tasks/${key}/time`).then((r) => r.items), api(`/tasks/${key}/activity`, { query: { limit: 15 } }).then((r) => r.items)]);
     if (mine !== loadSeq) return; // a newer load is in flight: an older response must never overwrite newer state
     [task, comments, time, acts] = fresh;
+    mdCache.clear(); // task chips show live status, so rendered text is fetched again after every reload
     render();
   }
   async function patch(change) {
@@ -895,11 +1171,6 @@ async function openTask(key) {
   function render() {
     clear(body);
     const title = h('input', { class: 'title-input', type: 'text', value: task.title, maxlength: 200, disabled: !editable, 'aria-label': 'Title', onchange: (e) => patch({ title: e.target.value }) });
-    const descChanged = () => drafts.description !== null && drafts.description !== task.description;
-    const desc = h('textarea', { 'aria-label': 'Description', placeholder: editable ? 'Add a description\u2026' : 'No description', disabled: !editable, value: drafts.description ?? task.description,
-      oninput: (e) => { drafts.description = e.target.value; saveDesc.classList.toggle('hidden', !descChanged()); } });
-    const saveDesc = h('button', { class: 'btn small primary' + (descChanged() ? '' : ' hidden'), onclick: act(async () => { await patch({ description: desc.value }); drafts.description = null; }) }, 'Save description');
-
     const statusOpts = [task.status, ...task.allowed_transitions];
     const sel = (label, value, pairs, name, nullable) => field(label, h('select', { value: value ?? '', disabled: !editable, onchange: (e) => patch({ [name]: e.target.value === '' && nullable ? null : e.target.value }) }, optionList(pairs)));
     const date = (label, name) => field(label, h('input', { type: 'date', value: task[name] || '', disabled: !editable, onchange: (e) => patch({ [name]: e.target.value || null }) }));
@@ -920,11 +1191,37 @@ async function openTask(key) {
       h('div', { class: 'row', style: { marginBottom: '6px' } }, h('strong', { class: 'muted', text: task.key }), badge(task.status, STATUS_LABEL[task.status]), task.is_overdue ? badge('overdue', 'Overdue') : null,
         task.blocked_by_open ? badge('blocked', `Waiting on ${task.blocked_by_open}`) : null, h('span', { class: 'spacer' }), h('button', { class: 'btn ghost', 'aria-label': 'Close', onclick: () => handle.close() }, '\u2715')),
       project.status === 'archived' ? h('p', { class: 'small muted', text: 'This project is archived, so its tasks are read-only.' }) : !editable ? h('p', { class: 'small muted', text: 'You have read-only access to this task.' }) : null,
-      h('div', { class: 'task-layout' }, h('div', {}, title, h('div', { class: 'stack', style: { marginTop: '8px' } }, desc, saveDesc),
+      h('div', { class: 'task-layout' }, h('div', {}, title, h('div', { style: { marginTop: '8px' } }, descriptionBlock()),
         subtasksSection(), dependenciesSection(), timeSection(), commentsSection(), activitySection()), side));
   }
 
   async function switchTo(otherKey) { handle.close(); openTask(otherKey); }
+  // The description is shown rendered. Editors get an Edit button (Markdown editor with preview) and can tick checklist items in place.
+  function descriptionBlock() {
+    // The whole text is saved, so it must be the text that is on screen: if anyone changed it since, show theirs instead of overwriting it.
+    const toggle = async (line, checked, box) => {
+      box.disabled = true;
+      let next = null;
+      try { const latest = await api('/tasks/' + key); next = latest.description === task.description ? mdToggleLine(task.description, line, checked) : null; } catch (e) { toast(e.message, 'error'); await loadAll(); return; }
+      if (next === null) { toast('The description changed meanwhile. Showing the latest version.', 'error'); await loadAll(); return; }
+      await patch({ description: next });
+    };
+    if (drafts.editingDesc) {
+      const ed = mdEditor({ value: drafts.description ?? task.description, label: 'Description', rows: 8, maxLength: 20000, submitHint: 'Ctrl+Enter to save',
+        placeholder: 'Add a description\u2026 Markdown works: **bold**, lists, `code`, task keys like ' + task.project + '-1 and @name',
+        onInput: (v) => { drafts.description = v; }, onSubmit: () => save.click() });
+      const save = h('button', { class: 'btn small primary', onclick: act(async () => {
+        await api('/tasks/' + key, { method: 'PATCH', body: { description: ed.value() } });
+        drafts.editingDesc = false; drafts.description = null; dirty = true; await loadAll();
+      }) }, 'Save description');
+      const cancel = h('button', { class: 'btn small', onclick: () => { drafts.editingDesc = false; drafts.description = null; render(); } }, 'Cancel');
+      if (drafts.focusDesc) { drafts.focusDesc = false; queueMicrotask(() => ed.focus()); }
+      return h('div', { class: 'stack' }, ed.node, h('div', { class: 'row' }, save, cancel));
+    }
+    const has = task.description.trim() !== '';
+    return h('div', { class: 'stack' }, has ? mdView(task.description, { openTask: switchTo, onToggle: editable ? toggle : null }) : (editable ? null : h('p', { class: 'muted small', text: 'No description' })),
+      editable ? h('div', {}, h('button', { class: 'btn small', onclick: () => { drafts.editingDesc = true; drafts.focusDesc = true; render(); } }, has ? 'Edit description' : 'Add a description\u2026')) : null);
+  }
   async function deleteTask() {
     if (!(await confirmBox(`Delete ${task.key} permanently? Its comments, time and history go with it.`, 'Delete task', true))) return;
     try { await api('/tasks/' + key, { method: 'DELETE' }); }
@@ -965,19 +1262,29 @@ async function openTask(key) {
       editable ? h('div', { class: 'row wrap', style: { marginTop: '6px' } }, hours, day, note, log) : null);
   }
   function commentsSection() {
-    const text = h('textarea', { placeholder: 'Write a comment\u2026 use @username to mention someone', 'aria-label': 'New comment', maxlength: 10000, value: drafts.comment, oninput: track('comment') });
-    const post = h('button', { class: 'btn small primary', onclick: act(async () => { if (!text.value.trim()) return; await api(`/tasks/${key}/comments`, { method: 'POST', body: { body: text.value } }); drafts.comment = ''; await reload(); }) }, 'Comment');
+    const composer = mdEditor({ value: drafts.comment, label: 'New comment', rows: 3, maxLength: 10000, submitHint: 'Ctrl+Enter to post', onInput: (v) => { drafts.comment = v; }, onSubmit: () => post.click(),
+      placeholder: 'Write a comment\u2026 Markdown works; use @username to mention someone, or a task key like ' + task.project + '-1' });
+    const post = h('button', { class: 'btn small primary', onclick: act(async () => { const text = composer.value(); if (!text.trim()) return; await api(`/tasks/${key}/comments`, { method: 'POST', body: { body: text } }); drafts.comment = ''; await reload(); }) }, 'Comment');
     return h('div', { class: 'section' }, h('h3', { text: `Comments (${comments.length})` }),
       comments.map((c) => h('div', { class: 'comment' }, h('div', { class: 'row' }, avatar(c.author), h('strong', { text: c.author.display_name }), h('span', { class: 'small muted', text: fmtAgo(c.created_at) + (c.edited_at ? ' (edited)' : '') }), h('span', { class: 'spacer' }),
         c.author.username === state.me.username && editable ? h('button', { class: 'btn ghost small', onclick: () => editComment(c) }, 'Edit') : null,
         (c.author.username === state.me.username || hasRole('manager')) && editable ? h('button', { class: 'btn ghost small', onclick: act(async () => { if (await confirmBox('Delete this comment?', 'Delete', true)) { await api('/comments/' + c.id, { method: 'DELETE' }); await reload(); } }) }, 'Delete') : null),
-        h('div', { class: 'body', text: c.body }))),
-      editable ? h('div', { class: 'stack', style: { marginTop: '8px' } }, text, h('div', {}, post)) : null);
+        h('div', { class: 'body' }, mdView(c.body, { openTask: switchTo, onToggle: c.author.username === state.me.username && editable ? async (line, checked, box) => {
+          box.disabled = true;
+          try {
+            const latest = (await api(`/tasks/${key}/comments`)).items.find((x) => x.id === c.id);
+            const next = latest && latest.body === c.body ? mdToggleLine(c.body, line, checked) : null;
+            if (next === null) toast('The comment changed meanwhile. Showing the latest version.', 'error');
+            else await api('/comments/' + c.id, { method: 'PATCH', body: { body: next } });
+          } catch (err) { toast(err.message, 'error'); }
+          await reload();
+        } : null })))),
+      editable ? h('div', { class: 'stack', style: { marginTop: '8px' } }, composer.node, h('div', {}, post)) : null);
   }
   function editComment(c) {
-    const area = h('textarea', { value: c.body, maxlength: 10000, 'aria-label': 'Edit comment' });
-    const save = h('button', { class: 'btn primary', onclick: () => guarded(save, async () => { await api('/comments/' + c.id, { method: 'PATCH', body: { body: area.value } }); m.close(); await reload(); }) }, 'Save');
-    const m = openModal({ title: 'Edit comment', narrow: true, content: area, footer: [h('button', { class: 'btn', onclick: () => m.close() }, 'Cancel'), save] });
+    const ed = mdEditor({ value: c.body, label: 'Edit comment', rows: 8, maxLength: 10000, onSubmit: () => save.click(), submitHint: 'Ctrl+Enter to save' });
+    const save = h('button', { class: 'btn primary', onclick: () => guarded(save, async () => { await api('/comments/' + c.id, { method: 'PATCH', body: { body: ed.value() } }); m.close(); await reload(); }) }, 'Save');
+    const m = openModal({ title: 'Edit comment', content: ed.node, footer: [h('button', { class: 'btn', onclick: () => m.close() }, 'Cancel'), save] });
   }
   function activitySection() {
     return h('div', { class: 'section' }, h('h3', { text: 'History' }), acts.length ? acts.map(activityItem) : h('div', { class: 'small muted', text: 'No history yet.' }));
